@@ -1,0 +1,19 @@
+[project]
+name = "ioctlance"
+version = "0.1.0"
+description = "IOCTLance symbolic execution analysis tooling"
+readme = "README.md"
+requires-python = ">=3.10,<3.11"
+dependencies = [
+    "angr==9.2.18",
+    "capstone==5.0.1",
+    "ipdb==0.13.9",
+    "ipython==8.5.0",
+    "psutil==7.2.2",
+    "pycparser==2.21",
+    "setuptools==68.2.2",
+]
+
+[tool.uv]
+package = false
+prerelease = "allow"

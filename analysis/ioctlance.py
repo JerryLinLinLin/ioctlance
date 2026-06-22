@@ -8,7 +8,11 @@ import techniques
 import argparse
 import time
 import ipdb
-import resource
+try:
+    import resource
+except ImportError:
+    resource = None
+    import psutil
 import IPython
 import sys
 import claripy
@@ -17,11 +21,10 @@ import archinfo
 import kernel_types
 import angr
 import subprocess
-import re
 import logging
 import os
 from io import StringIO
-from pathlib import Path
+from capstone import Cs, CS_ARCH_X86, CS_MODE_32, CS_MODE_64
 
 from angr.exploration_techniques.director import ExecuteAddressGoal
 import logging.config
@@ -31,6 +34,11 @@ logging.config.dictConfig({
     'disable_existing_loggers': True,
 })
 reload(logging)
+
+def current_memory_usage():
+    if resource is not None:
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return psutil.Process(os.getpid()).memory_info().rss // 1024
 
 def fixup_import_symbols(state):
     globals.star_ps_process_type = fix_object_type_import(state, "PsProcessType", globals.ps_process_type)
@@ -280,94 +288,98 @@ def find_hook_func():
         globals.proj.hook(memcpy_hook_address, hooks.HookMemcpy(cc=globals.mycc))
 
 
-def find_targets(driver_path):
-    # Parse the driver file to get assembly with objdump.
-    command = f'objdump --insn-width=16 -d "{driver_path}"'
-    proc = subprocess.Popen([command], shell=True, stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, encoding='utf8')
+def capstone_disassembler():
+    if globals.proj.arch.name == archinfo.ArchX86.name:
+        disassembler = Cs(CS_ARCH_X86, CS_MODE_32)
+        disassembler.skipdata = True
+        return disassembler
+    if globals.proj.arch.name == archinfo.ArchAMD64.name:
+        disassembler = Cs(CS_ARCH_X86, CS_MODE_64)
+        disassembler.skipdata = True
+        return disassembler
+    return None
 
-    for line in proc.stdout:
+
+def executable_regions():
+    obj = globals.proj.loader.main_object
+    regions = [r for r in obj.segments if getattr(r, 'is_executable', False)]
+    if not regions and hasattr(obj, 'sections'):
+        regions = [r for r in obj.sections if getattr(r, 'is_executable', False)]
+    return regions
+
+
+def format_instruction(insn):
+    op_str = f' {insn.op_str}' if insn.op_str else ''
+    return f'{insn.address:x}:\t{bytes(insn.bytes).hex(" ")}\t{insn.mnemonic}{op_str}'
+
+
+def hook_target_instruction(insn):
+    mnemonic = insn.mnemonic.lower()
+    op_str = insn.op_str.lower()
+    addr = insn.address
+    size = insn.size
+
+    if mnemonic == 'out' and op_str.startswith('dx,'):
+        globals.proj.hook(addr, opcodes.out_hook, size)
+    elif mnemonic.startswith('int'):
+        globals.proj.hook(addr, opcodes.int_hook, size)
+    elif mnemonic == 'wrmsr':
+        globals.proj.hook(addr, opcodes.wrmsr_hook, size)
+    elif 'lock' in mnemonic and 'inc' not in mnemonic and 'dec' not in mnemonic:
+        globals.proj.hook(addr, opcodes.lock_hook, size)
+    elif mnemonic == 'rep movsb':
+        globals.proj.hook(addr, opcodes.rep_movsb_hook, size)
+    elif mnemonic == 'rep movsw':
+        globals.proj.hook(addr, opcodes.rep_movsw_hook, size)
+    elif mnemonic in ('rep movsd', 'rep movsl'):
+        globals.proj.hook(addr, opcodes.rep_movsd_hook, size)
+    elif mnemonic == 'rep stosb':
+        globals.proj.hook(addr, opcodes.rep_stosb_hook, size)
+    elif mnemonic == 'rep stosw':
+        globals.proj.hook(addr, opcodes.rep_stosw_hook, size)
+    elif mnemonic in ('rep stosd', 'rep stosl'):
+        globals.proj.hook(addr, opcodes.rep_stosd_hook, size)
+    elif mnemonic == 'rep stosq':
+        globals.proj.hook(addr, opcodes.rep_stosq_hook, size)
+    elif mnemonic == 'rdpmc':
+        globals.proj.hook(addr, opcodes.rdpmc_hook, size)
+    elif mnemonic.startswith('pushf'):
+        globals.proj.hook(addr, opcodes.pushfw_hook, size)
+    elif mnemonic.startswith('popf'):
+        globals.proj.hook(addr, opcodes.popfw_hook, size)
+    elif mnemonic in ('outsb', 'outsw', 'outsd', 'outsl'):
+        globals.proj.hook(addr, opcodes.outs_hook, size)
+    elif mnemonic in ('insb', 'insw', 'insd', 'insl'):
+        globals.proj.hook(addr, opcodes.ins_hook, size)
+    elif mnemonic == 'lfence':
+        globals.proj.hook(addr, opcodes.lfence_hook, size)
+    elif mnemonic == 'sidt':
+        globals.proj.hook(addr, opcodes.sidt_hook, size)
+    elif mnemonic == 'lidt':
+        globals.proj.hook(addr, opcodes.lidt_hook, size)
+    else:
+        return False
+
+    utils.print_debug(format_instruction(insn))
+    return True
+
+
+def find_targets(_driver_path):
+    # Disassemble mapped executable regions with Capstone and hook opcodes that angr cannot model directly.
+    disassembler = capstone_disassembler()
+    if disassembler is None:
+        utils.print_error(f'unsupported architecture for opcode scanning: {globals.proj.arch.name}')
+        return
+
+    for region in executable_regions():
         try:
-            addr = int(line.strip().split(':')[0], 16)
-        except:
+            code = globals.proj.loader.memory.load(region.vaddr, region.memsize)
+        except KeyError as e:
+            utils.print_error(f'cannot read executable region at {hex(region.vaddr)}: {e}')
             continue
 
-        # Use regular expression to find opcode int and out in the binary.
-        is_out = re.search('out[ \t]+%([a-z0-9]+),\(%([a-z0-9]+)\)$', line)
-        is_int = re.search('[ \t]*int[ \t]*', line)
-
-        # Hook the target opcode.
-        if is_out:
-            size = len(line.strip().split('out')[0].split()) - 1
-            utils.print_debug(f'{line}')
-            globals.proj.hook(addr, opcodes.out_hook, size)
-        elif is_int:
-            utils.print_debug(f'{line}')
-            globals.proj.hook(addr, opcodes.int_hook, 2)
-        elif 'wrmsr' in line:
-            utils.print_debug(f'{line}')
-            globals.proj.hook(addr, opcodes.wrmsr_hook, 2)
-        elif 'lock' in line and not 'inc' in line and not 'dec' in line:
-            utils.print_debug(f'{line}')
-            size = len(line.strip().split('lock')[0].split()) - 1
-            globals.proj.hook(addr, opcodes.lock_hook, size)
-        elif 'rep movsb' in line:
-            utils.print_debug(f'{line}')
-            globals.proj.hook(addr, opcodes.rep_movsb_hook, 2)
-        elif 'rep movsw' in line:
-            utils.print_debug(f'{line}')
-            globals.proj.hook(addr, opcodes.rep_movsw_hook, 3)
-        elif 'rep movsd' in line or 'rep movsl' in line:
-            utils.print_debug(f'{line}')
-            globals.proj.hook(addr, opcodes.rep_movsd_hook, 2)
-        elif 'rep stos %al' in line:
-            globals.proj.hook(addr, opcodes.rep_stosb_hook, 2)
-            utils.print_debug(f'{line}')
-        elif 'rep stos %ax' in line:
-            globals.proj.hook(addr, opcodes.rep_stosw_hook, 3)
-            utils.print_debug(f'{line}')
-        elif 'rep stos %eax' in line:
-            globals.proj.hook(addr, opcodes.rep_stosd_hook, 3)
-            utils.print_debug(f'{line}')
-        elif 'rep stos %rax' in line:
-            globals.proj.hook(addr, opcodes.rep_stosq_hook, 3)
-            utils.print_debug(f'{line}')
-        elif 'rdpmc' in line:
-            globals.proj.hook(addr, opcodes.rdpmc_hook, 2)
-            utils.print_debug(f'{line}')
-        elif 'pushfw' in line:
-            globals.proj.hook(addr, opcodes.pushfw_hook, 2)
-            utils.print_debug(f'{line}')
-        elif 'popfw' in line:
-            globals.proj.hook(addr, opcodes.popfw_hook, 2)
-            utils.print_debug(f'{line}')
-        elif 'outsb' in line:
-            globals.proj.hook(addr, opcodes.outs_hook, 2)
-            utils.print_debug(f'{line}')
-        elif 'outsl' in line:
-            globals.proj.hook(addr, opcodes.outs_hook, 2)
-            utils.print_debug(f'{line}')
-        elif 'outsw' in line:
-            globals.proj.hook(addr, opcodes.outs_hook, 3)
-            utils.print_debug(f'{line}')
-        elif 'insb' in line:
-            globals.proj.hook(addr, opcodes.ins_hook, 2)
-            utils.print_debug(f'{line}')
-        elif 'insl' in line:
-            globals.proj.hook(addr, opcodes.ins_hook, 2)
-            utils.print_debug(f'{line}')
-        elif 'insw' in line:
-            globals.proj.hook(addr, opcodes.ins_hook, 3)
-            utils.print_debug(f'{line}')
-        elif 'lfence' in line:
-            globals.proj.hook(addr, opcodes.lfence_hook, 3)
-            utils.print_debug(f'{line}')
-        elif 'sidt' in line:
-            globals.proj.hook(addr, opcodes.sidt_hook, 3)
-            utils.print_debug(f'{line}')
-        elif 'lidt' in line:
-            globals.proj.hook(addr, opcodes.lidt_hook, 3)
-            utils.print_debug(f'{line}')
+        for insn in disassembler.disasm(code, region.vaddr):
+            hook_target_instruction(insn)
 
 
 def analyze_driver(driver_path):
@@ -484,7 +496,7 @@ def analyze_driver(driver_path):
 
     if driver_type == 'wdm':
         # Parse the driver file and find device name by searching pattern.
-        start_memory = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        start_memory = current_memory_usage()
         start_time = time.time()
 
         globals.basic_info['time'] = {}
@@ -502,7 +514,7 @@ def analyze_driver(driver_path):
 
         globals.basic_info['ioctl handler'] = hex(ioctl_handler)
         globals.basic_info['time']['ioctl handler'] = round(time.time() - start_time)
-        globals.basic_info['memory']['ioctl handler'] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - start_memory
+        globals.basic_info['memory']['ioctl handler'] = current_memory_usage() - start_memory
         globals.basic_info['unique addr']['ioctl handler'] = len(set().union(*[list(l.history.bbl_addrs) for k in [globals.simgr.stashes[j] for j in [i for i in globals.simgr.stashes]] for l in k])) if globals.simgr else 0
 
         # If getting ioctl handler successfully, start hunting vulnerabilities.
@@ -515,7 +527,7 @@ def analyze_driver(driver_path):
 
             # Store the starting time, memory, history addresses.
             start_time = time.time()
-            start_memory = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            start_memory = current_memory_usage()
             start_unique_addr = len(set([i for i in ioctl_handler_state.history.bbl_addrs]))
 
             # Start hunting vulnerabilities.
@@ -524,7 +536,7 @@ def analyze_driver(driver_path):
 
             # Store the ending time, memory, history addresses to get performance after hunting.
             globals.basic_info['time']['hunting vulns'] = round(time.time() - start_time)
-            globals.basic_info['memory']['hunting vulns'] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - start_memory
+            globals.basic_info['memory']['hunting vulns'] = current_memory_usage() - start_memory
             globals.basic_info['unique addr']['hunting vulns'] = len(set().union(*[list(l.history.bbl_addrs) for k in [globals.simgr.stashes[j] for j in [i for i in globals.simgr.stashes]] for l in k])) - start_unique_addr
         else:
             utils.print_error(f'ioctl handler: {hex(ioctl_handler)}, ioctl handler state: {ioctl_handler_state}\n')
@@ -562,15 +574,27 @@ if __name__ == '__main__':
 
             for f in walk['files']:
                 if f.lower().endswith('.sys') or f.lower().endswith('.dll'):
-                    if os.path.isfile(f'{root}/{f}.json') and not globals.args.overwrite:
-                        utils.print_info(f'{root}/{f} had been analyzed.')
+                    driver_path = os.path.join(root, f)
+                    if os.path.isfile(f'{driver_path}.json') and not globals.args.overwrite:
+                        utils.print_info(f'{driver_path} had been analyzed.')
                         continue
-                    globals.basic_info['path'] = f'{root}/{f}'
-                    command = f'timeout {globals.args.total_timeout * 3} python3 {__file__} "{root}/{f}" {" ".join(sys.argv[2:])}'
-                    utils.print_info(f'{command}')
-                    proc = subprocess.Popen([command], shell=True, stdout=subprocess.PIPE,
+                    globals.basic_info['path'] = driver_path
+                    child_args = sys.argv[1:].copy()
+                    try:
+                        child_args[child_args.index(globals.args.path)] = driver_path
+                    except ValueError:
+                        child_args = [driver_path] + sys.argv[2:]
+                    command = [sys.executable, __file__] + child_args
+                    utils.print_info(f'{" ".join(command)}')
+                    proc = subprocess.Popen(command, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, encoding='utf8')
-                    proc.wait()
+                    timeout = globals.args.total_timeout * 3 if globals.args.total_timeout else None
+                    try:
+                        proc.wait(timeout=timeout)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                        utils.print_error(f'total timeout while analyzing {driver_path}')
     elif os.path.isfile(globals.args.path):
         # Analyze the driver file if it is not analyzed before or overwrite specified.
         if not os.path.isfile(f'{globals.args.path}.json') or globals.args.overwrite:

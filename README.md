@@ -30,7 +30,21 @@ Presented at [CODE BLUE 2023](https://codeblue.jp/2023/en/), this project titled
 
 
 ## Build
-### Docker (Recommand)
+### uv (Windows/local)
+```
+uv sync
+uv run python analysis/ioctlance.py -h
+uv run python evaluation/statistics.py -h
+```
+
+To analyze drivers locally:
+```
+uv run python analysis/ioctlance.py dataset
+```
+
+The uv environment uses a managed CPython 3.10 interpreter and installs the pinned `angr` stack from `pyproject.toml`/`uv.lock`. Opcode scanning is handled in Python with Capstone, so no external `objdump`/binutils install is required for the local Windows workflow. Docker/Linux remains the most reproducible environment for complete analysis.
+
+### Docker (Recommended)
 ```
 docker build .
 docker run -it <IOCTLance IMAGE ID> bash
