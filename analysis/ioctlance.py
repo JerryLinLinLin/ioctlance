@@ -23,6 +23,7 @@ import angr
 import subprocess
 import logging
 import os
+import tempfile
 from io import StringIO
 from capstone import Cs, CS_ARCH_X86, CS_MODE_32, CS_MODE_64
 from capstone.x86_const import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
@@ -44,6 +45,325 @@ def current_memory_usage():
 
 def stash_summary(simgr):
     return ', '.join(f'{name}={len(stash)}' for name, stash in simgr.stashes.items() if len(stash)) or 'empty'
+
+def output_path_for_driver(driver_path):
+    return globals.args.output if globals.args.output else driver_path + '.json'
+
+def write_json_atomic(path, data):
+    directory = os.path.dirname(os.path.abspath(path)) or '.'
+    os.makedirs(directory, exist_ok=True)
+    handle = tempfile.NamedTemporaryFile('w', delete=False, dir=directory, encoding='utf8')
+    tmp_path = handle.name
+    try:
+        with handle:
+            json.dump(data, handle, indent=4)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+def write_driver_info(driver_path):
+    globals.driver_info['basic'] = globals.basic_info
+    globals.driver_info['vuln'] = globals.vulns_info
+    globals.driver_info['error'] = globals.error_msgs
+    write_json_atomic(output_path_for_driver(driver_path), globals.driver_info)
+
+def ordered_hex_union(*groups):
+    seen = set()
+    values = []
+    for group in groups:
+        for value in group or []:
+            if isinstance(value, int):
+                item = hex(value)
+            else:
+                item = str(value)
+            if item not in seen:
+                seen.add(item)
+                values.append(item)
+    return values
+
+def normalized_json_key(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), default=str)
+
+def merge_parallel_results(base_basic, discovered_ioctls, worker_docs, coordinator_errors, worker_results, start_time, start_memory, collection_info):
+    merged_basic = json.loads(json.dumps(base_basic))
+    worker_ioctl_groups = []
+    for doc in worker_docs:
+        worker_ioctl_groups.append(doc.get('basic', {}).get('IoControlCodes', []))
+
+    merged_basic['IoControlCodes'] = ordered_hex_union([hex(i) for i in discovered_ioctls], *worker_ioctl_groups)
+    merged_basic.setdefault('time', {})['hunting vulns'] = round(time.time() - start_time)
+    merged_basic.setdefault('memory', {})['hunting vulns'] = current_memory_usage() - start_memory
+    merged_basic.setdefault('unique addr', {})['hunting vulns'] = 0
+
+    worker_metadata = []
+    peak_memory = 0
+    for result in worker_results:
+        peak_memory = max(peak_memory, result.get('peak_memory_kb', 0) or 0)
+        worker_metadata.append({
+            'ioctl': hex(result['ioctl']) if isinstance(result.get('ioctl'), int) else str(result.get('ioctl')),
+            'returncode': result.get('returncode'),
+            'timed_out': bool(result.get('timed_out')),
+            'output': result.get('output_path'),
+            'seconds': result.get('seconds'),
+            'peak_memory_kb': result.get('peak_memory_kb', 0),
+        })
+
+    merged_basic['parallel'] = {
+        'enabled': True,
+        'workers': worker_metadata,
+        'timed_out_ioctls': [item['ioctl'] for item in worker_metadata if item['timed_out']],
+        'collector': collection_info,
+        'wall_time': merged_basic['time']['hunting vulns'],
+        'peak_worker_memory_kb': peak_memory,
+    }
+
+    vulns = []
+    seen_vulns = set()
+    errors = list(coordinator_errors)
+    for doc in worker_docs:
+        for vuln in doc.get('vuln', []):
+            key = normalized_json_key(vuln)
+            if key in seen_vulns:
+                continue
+            seen_vulns.add(key)
+            vulns.append(vuln)
+        errors.extend(doc.get('error', []))
+
+    for result in worker_results:
+        if result.get('timed_out'):
+            errors.append(f'parallel worker timeout for IoControlCode {hex(result["ioctl"])}')
+        elif result.get('returncode') not in (0, None):
+            errors.append(f'parallel worker failed for IoControlCode {hex(result["ioctl"])}: return code {result.get("returncode")}')
+        elif result.get('missing_output'):
+            errors.append(f'parallel worker produced no JSON for IoControlCode {hex(result["ioctl"])}')
+
+    return {'basic': merged_basic, 'vuln': vulns, 'error': errors}
+
+def parallel_worker_command(driver_path, ioctl_handler, ioctl, output_path, parsed_args, script_path=None):
+    command = [sys.executable, script_path or __file__, '-o']
+
+    command += ['-T', str(parsed_args.total_timeout)]
+    command += ['-t', str(parsed_args.timeout)]
+    if parsed_args.length:
+        command += ['-l', str(parsed_args.length)]
+    if parsed_args.bound:
+        command += ['-b', str(parsed_args.bound)]
+    if parsed_args.global_var != '0':
+        command += ['-g', str(parsed_args.global_var)]
+    if parsed_args.exclude:
+        command += ['-e', parsed_args.exclude]
+    if parsed_args.recursion:
+        command.append('-r')
+    if parsed_args.complete:
+        command.append('-c')
+    if parsed_args.debug:
+        command.append('-d')
+
+    command += ['-a', hex(ioctl_handler), '-i', hex(ioctl), '--output', output_path, driver_path]
+    return command
+
+def process_memory_kb(pid):
+    try:
+        import psutil as psutil_module
+        return psutil_module.Process(pid).memory_info().rss // 1024
+    except Exception:
+        return 0
+
+def run_parallel_workers(worker_specs, max_workers, worker_timeout):
+    pending = list(worker_specs)
+    running = []
+    completed = []
+
+    while pending or running:
+        while pending and len(running) < max_workers:
+            spec = pending.pop(0)
+            stdout_handle = open(spec['stdout_path'], 'w', encoding='utf8')
+            stderr_handle = open(spec['stderr_path'], 'w', encoding='utf8')
+            proc = subprocess.Popen(spec['command'], stdout=stdout_handle, stderr=stderr_handle, encoding='utf8')
+            running.append({
+                **spec,
+                'proc': proc,
+                'stdout_handle': stdout_handle,
+                'stderr_handle': stderr_handle,
+                'started_at': time.time(),
+                'peak_memory_kb': 0,
+            })
+
+        still_running = []
+        for item in running:
+            proc = item['proc']
+            item['peak_memory_kb'] = max(item['peak_memory_kb'], process_memory_kb(proc.pid))
+            timed_out = False
+            if worker_timeout and time.time() - item['started_at'] > worker_timeout:
+                proc.kill()
+                timed_out = True
+
+            returncode = proc.poll()
+            if returncode is None and not timed_out:
+                still_running.append(item)
+                continue
+
+            if returncode is None:
+                returncode = proc.wait()
+
+            item['stdout_handle'].close()
+            item['stderr_handle'].close()
+            completed.append({
+                'ioctl': item['ioctl'],
+                'command': item['command'],
+                'output_path': item['output_path'],
+                'returncode': returncode,
+                'timed_out': timed_out,
+                'seconds': round(time.time() - item['started_at'], 2),
+                'peak_memory_kb': item['peak_memory_kb'],
+                'missing_output': not os.path.isfile(item['output_path']),
+            })
+
+        running = still_running
+        if running:
+            time.sleep(0.25)
+
+    return completed
+
+def parallel_results_need_fallback(discovered_ioctls, worker_docs, worker_results):
+    successful_results = [result for result in worker_results if result.get('returncode') == 0 and not result.get('timed_out') and not result.get('missing_output')]
+    if not successful_results:
+        return True
+
+    docs_by_output = {doc.get('_output_path'): doc for doc in worker_docs}
+    for result in successful_results:
+        doc = docs_by_output.get(result['output_path'])
+        ioctls = set(doc.get('basic', {}).get('IoControlCodes', [])) if doc else set()
+        if hex(result['ioctl']) not in ioctls:
+            return True
+
+    return False
+
+def worker_timeout_seconds():
+    if not globals.args.total_timeout:
+        return None
+    return globals.args.total_timeout + 120
+
+def ioctl_collection_timeout_seconds():
+    if not globals.args.total_timeout:
+        return 60
+    return min(60, max(20, globals.args.total_timeout // 4))
+
+def run_parallel_ioctl_analysis(driver_path, ioctl_handler, discovered_ioctls, base_basic, start_time, start_memory, collection_info):
+    if not discovered_ioctls:
+        return None
+
+    max_workers = max(1, min(globals.args.parallel_ioctls, len(discovered_ioctls)))
+    utils.print_info(f'starting {len(discovered_ioctls)} per-IOCTL workers with concurrency {max_workers}')
+
+    output_dir = os.path.dirname(os.path.abspath(output_path_for_driver(driver_path))) or '.'
+    os.makedirs(output_dir, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='ioctlance-workers-', dir=output_dir) as work_dir:
+        worker_specs = []
+        for ioctl in discovered_ioctls:
+            output_path = os.path.join(work_dir, f'{ioctl:08x}.json')
+            worker_specs.append({
+                'ioctl': ioctl,
+                'output_path': output_path,
+                'stdout_path': os.path.join(work_dir, f'{ioctl:08x}.stdout.txt'),
+                'stderr_path': os.path.join(work_dir, f'{ioctl:08x}.stderr.txt'),
+                'command': parallel_worker_command(driver_path, ioctl_handler, ioctl, output_path, globals.args),
+            })
+
+        worker_results = run_parallel_workers(worker_specs, max_workers, worker_timeout_seconds())
+        worker_docs = []
+        for result in worker_results:
+            if not os.path.isfile(result['output_path']):
+                continue
+            try:
+                with open(result['output_path'], 'r', encoding='utf8') as f:
+                    doc = json.load(f)
+                    doc['_output_path'] = result['output_path']
+                    worker_docs.append(doc)
+            except (OSError, json.JSONDecodeError) as e:
+                result['missing_output'] = True
+                utils.print_error(f'cannot read worker JSON for IoControlCode {hex(result["ioctl"])}: {e}')
+
+        if parallel_results_need_fallback(discovered_ioctls, worker_docs, worker_results):
+            utils.print_error('parallel worker validation failed; falling back to monolithic analysis')
+            return None
+
+        return merge_parallel_results(
+            base_basic,
+            discovered_ioctls,
+            worker_docs,
+            list(globals.error_msgs),
+            worker_results,
+            start_time,
+            start_memory,
+            collection_info,
+        )
+
+def should_run_parallel_fanout(discovered_ioctls, collection_info):
+    if collection_info.get('timed_out') or collection_info.get('state_exploded'):
+        return True
+
+    min_ioctl_count = max(16, globals.args.parallel_ioctls * 4)
+    if len(discovered_ioctls) >= min_ioctl_count:
+        return True
+
+    utils.print_info(
+        f'parallel IOCTL fanout skipped for {len(discovered_ioctls)} collected codes; '
+        f'using monolithic analysis to avoid subprocess overhead'
+    )
+    return False
+
+def likely_ioctl_value(value):
+    value = int(value) & 0xffffffff
+    if value == 0:
+        return False
+    try:
+        obj = globals.proj.loader.main_object
+        if obj.min_addr <= value <= obj.max_addr:
+            return False
+    except Exception:
+        pass
+
+    decoded = utils.decode_ioctl(value)
+    return int(decoded['device_type'], 16) != 0 and int(decoded['function'], 16) != 0
+
+def static_ioctl_candidates(ioctl_handler_addr):
+    func = globals.cfg.kb.functions.get(ioctl_handler_addr)
+    if not func:
+        return []
+
+    candidates = set()
+    for block in func.blocks:
+        for insn in block.capstone.insns:
+            if insn.mnemonic.lower() not in ('cmp', 'sub'):
+                continue
+            for operand in insn.insn.operands:
+                if operand.type != X86_OP_IMM:
+                    continue
+                value = operand.imm & 0xffffffff
+                if likely_ioctl_value(value):
+                    candidates.add(value)
+
+    return sorted(candidates)
+
+def strip_parallel_directory_args(argv):
+    stripped = []
+    skip_next = False
+    for arg in argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg in ('--parallel-ioctls', '--output'):
+            skip_next = True
+            continue
+        if arg.startswith('--parallel-ioctls=') or arg.startswith('--output='):
+            continue
+        stripped.append(arg)
+    return stripped
 
 def fixup_import_symbols(state):
     globals.star_ps_process_type = fix_object_type_import(state, "PsProcessType", globals.ps_process_type)
@@ -169,9 +489,8 @@ def fix_object_type_import(state: angr.SimState, object_type_name: str, object_t
     star_ps_object_type = claripy.BVS(f'*{object_type_name}', state.arch.bits)
     state.memory.store(ps_object_type, star_ps_object_type, state.arch.bytes, endness=state.arch.memory_endness, disable_actions=True, inspect=False)
     return star_ps_object_type
-    
-def hunting(driver_base_state: angr.SimState, ioctl_handler_addr):
-    globals.phase = 2
+
+def prepare_hunting_state(driver_base_state: angr.SimState, ioctl_handler_addr, enable_vuln_breakpoints=True):
     if 'device_object_addr' in driver_base_state.globals:
         device_object_addr = claripy.BVV(driver_base_state.globals['device_object_addr'], driver_base_state.arch.bits)
     else:
@@ -215,8 +534,9 @@ def hunting(driver_base_state: angr.SimState, ioctl_handler_addr):
         state.inspect._breakpoints['mem_write'].pop()
     while len(state.inspect._breakpoints['call']) > 0:
         state.inspect._breakpoints['call'].pop()
-    state.inspect.b('mem_read', when=angr.BP_BEFORE, action=breakpoints.b_mem_read)
-    state.inspect.b('mem_write', when=angr.BP_BEFORE, action=breakpoints.b_mem_write)
+    if enable_vuln_breakpoints:
+        state.inspect.b('mem_read', when=angr.BP_BEFORE, action=breakpoints.b_mem_read)
+        state.inspect.b('mem_write', when=angr.BP_BEFORE, action=breakpoints.b_mem_write)
     state.inspect.b('call', when=angr.BP_BEFORE, action=breakpoints.b_call)
 
     state.memory.store(globals.irp_addr, irp)
@@ -248,6 +568,12 @@ def hunting(driver_base_state: angr.SimState, ioctl_handler_addr):
         state.add_constraints(globals.IoControlCode == int(globals.args.ioctlcode, 16))
     else:
         _params.DeviceIoControl.IoControlCode.val = globals.IoControlCode
+
+    return state
+
+def hunting(driver_base_state: angr.SimState, ioctl_handler_addr):
+    globals.phase = 2
+    state = prepare_hunting_state(driver_base_state, ioctl_handler_addr, enable_vuln_breakpoints=True)
 
     globals.simgr = globals.proj.factory.simgr(state)
     globals.simgr.populate('found', [])    
@@ -281,6 +607,53 @@ def hunting(driver_base_state: angr.SimState, ioctl_handler_addr):
     if globals.simgr.errored:
         for s in globals.simgr.errored:
             utils.print_error(f'{repr(s)}')
+
+def collect_ioctls(driver_base_state: angr.SimState, ioctl_handler_addr):
+    globals.phase = 2
+    old_collecting = globals.collecting_ioctls
+    globals.collecting_ioctls = True
+    start_time = time.time()
+    try:
+        state = prepare_hunting_state(driver_base_state, ioctl_handler_addr, enable_vuln_breakpoints=False)
+
+        globals.simgr = globals.proj.factory.simgr(state)
+        globals.simgr.use_technique(angr.exploration_techniques.DFS())
+
+        if globals.args.bound:
+            globals.simgr.use_technique(angr.exploration_techniques.LoopSeer(cfg=globals.cfg, functions=None, bound=globals.args.bound))
+            globals.simgr.use_technique(angr.exploration_techniques.LocalLoopSeer(bound=globals.args.bound))
+
+        if globals.args.length:
+            globals.simgr.use_technique(angr.exploration_techniques.LengthLimiter(globals.args.length))
+
+        collection_timeout = ioctl_collection_timeout_seconds()
+        collector = techniques.IoctlCollector(threshold=10000, total_timeout=collection_timeout)
+        globals.simgr.use_technique(collector)
+
+        while (
+            (len(globals.simgr.active) > 0 or len(globals.simgr.deferred) > 0)
+            and not collector.state_exploded_bool
+            and not collector.timed_out_bool
+        ):
+            try:
+                globals.simgr.step(num_inst=1)
+            except Exception as e:
+                utils.print_error(f'error while collecting IOCTLs on state {globals.simgr.active}: {str(e)}')
+                globals.simgr.move(from_stash='active', to_stash='_Drop')
+            utils.print_debug(f'ioctl collector simgr: {globals.simgr}, {stash_summary(globals.simgr)}')
+
+        if globals.simgr.errored:
+            for s in globals.simgr.errored:
+                utils.print_error(f'{repr(s)}')
+
+        return collector.ioctls, {
+            'timed_out': collector.timed_out_bool,
+            'state_exploded': collector.state_exploded_bool,
+            'seconds': round(time.time() - start_time),
+            'timeout': collection_timeout,
+        }
+    finally:
+        globals.collecting_ioctls = old_collecting
 
 
 def find_hook_func():
@@ -770,6 +1143,40 @@ def analyze_driver(driver_path):
 
             # Start hunting vulnerabilities.
             globals.basic_info['IoControlCodes'] = []
+            parallel_result = None
+            if globals.args.parallel_ioctls and not globals.args.ioctlcode:
+                static_candidates = static_ioctl_candidates(ioctl_handler)
+                static_collection_info = {
+                    'timed_out': False,
+                    'state_exploded': False,
+                    'seconds': 0,
+                    'source': 'static',
+                    'candidate_count': len(static_candidates),
+                }
+                if static_candidates and not should_run_parallel_fanout(static_candidates, static_collection_info):
+                    pass
+                else:
+                    collection_state = ioctl_handler_state.copy()
+                    discovered_ioctls, collection_info = collect_ioctls(collection_state, ioctl_handler)
+                    if discovered_ioctls and should_run_parallel_fanout(discovered_ioctls, collection_info):
+                        base_basic = json.loads(json.dumps(globals.basic_info))
+                        parallel_result = run_parallel_ioctl_analysis(
+                            driver_path,
+                            ioctl_handler,
+                            discovered_ioctls,
+                            base_basic,
+                            start_time,
+                            start_memory,
+                            collection_info,
+                        )
+                    elif not discovered_ioctls:
+                        utils.print_error('parallel IOCTL collection found no IoControlCodes; falling back to monolithic analysis')
+
+            if parallel_result:
+                globals.driver_info = parallel_result
+                write_json_atomic(output_path_for_driver(driver_path), globals.driver_info)
+                return
+
             hunting(ioctl_handler_state, ioctl_handler)
 
             # Store the ending time, memory, history addresses to get performance after hunting.
@@ -780,10 +1187,7 @@ def analyze_driver(driver_path):
             utils.print_error(f'ioctl handler: {hex(ioctl_handler)}, ioctl handler state: {ioctl_handler_state}\n')
         
         # Output the result to a json file.
-        globals.driver_info['basic'] = globals.basic_info
-        globals.driver_info['vuln'] = globals.vulns_info
-        globals.driver_info['error'] = globals.error_msgs
-        open(driver_path + '.json', 'w').write(json.dumps(globals.driver_info, indent=4))
+        write_driver_info(driver_path)
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
@@ -799,10 +1203,15 @@ if __name__ == '__main__':
     parser.add_argument('-r', '--recursion', default=False, action='store_true', help='do not kill state if detecting recursion (default False)')
     parser.add_argument('-c', '--complete', default=False, action='store_true', help='get complete base state (default False)')
     parser.add_argument('-d', '--debug', default=False, action='store_true', help='print debug info while analyzing (default False)')
+    parser.add_argument('--parallel-ioctls', type=int, default=0, help='run discovered IoControlCodes in parallel subprocesses (default 0 disabled)')
+    parser.add_argument('--output', default='', help=argparse.SUPPRESS)
     parser.add_argument('path', type=str, help='dir (including subdirectory) or file path to the driver(s) to analyze')
     globals.args = parser.parse_args()
+    globals.args.parallel_ioctls = max(0, globals.args.parallel_ioctls)
 
     if os.path.isdir(globals.args.path):
+        if globals.args.parallel_ioctls:
+            utils.print_info('parallel IOCTL mode is disabled for directory traversal; child analyses will run serially')
         # If a directory given, analyze all the drivers in the directory.
         walks = [{'root': root, 'dirs': dirs, 'files': files} for root, dirs, files in os.walk(globals.args.path)]
         for walk in walks:
@@ -817,11 +1226,11 @@ if __name__ == '__main__':
                         utils.print_info(f'{driver_path} had been analyzed.')
                         continue
                     globals.basic_info['path'] = driver_path
-                    child_args = sys.argv[1:].copy()
+                    child_args = strip_parallel_directory_args(sys.argv[1:].copy())
                     try:
                         child_args[child_args.index(globals.args.path)] = driver_path
                     except ValueError:
-                        child_args = [driver_path] + sys.argv[2:]
+                        child_args = [driver_path] + strip_parallel_directory_args(sys.argv[2:])
                     command = [sys.executable, __file__] + child_args
                     utils.print_info(f'{" ".join(command)}')
                     proc = subprocess.Popen(command, stdout=subprocess.DEVNULL,
@@ -835,7 +1244,7 @@ if __name__ == '__main__':
                         utils.print_error(f'total timeout while analyzing {driver_path}')
     elif os.path.isfile(globals.args.path):
         # Analyze the driver file if it is not analyzed before or overwrite specified.
-        if not os.path.isfile(f'{globals.args.path}.json') or globals.args.overwrite:
+        if not os.path.isfile(output_path_for_driver(globals.args.path)) or globals.args.overwrite:
             globals.basic_info['path'] = globals.args.path
             analyze_driver(globals.args.path)
         else:

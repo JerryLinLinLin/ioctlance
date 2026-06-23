@@ -27,6 +27,8 @@ proj = None
 cfg = None
 simgr = None
 
+collecting_ioctls = False
+
 eval_upto = 3
 vulns_unique = set()
 driver_info = {}

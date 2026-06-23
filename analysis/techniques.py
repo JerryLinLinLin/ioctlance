@@ -5,6 +5,91 @@ import time
 import globals
 
 
+class IoctlCollector(angr.exploration_techniques.ExplorationTechnique):
+    def __init__(self, stashes=('active', 'deferred', 'errored'), threshold=10000, total_timeout=None):
+        super(IoctlCollector, self).__init__()
+        self._stashes = stashes
+        self._threshold = threshold
+        self._total_timeout = total_timeout
+        self.total_time = time.time()
+        self.ioctls = []
+        self.state_exploded_bool = False
+        self.timed_out_bool = False
+
+    @staticmethod
+    def _state_ioctl(state):
+        if globals.IoControlCode is None:
+            return None
+        try:
+            return state.solver.eval_one(globals.IoControlCode)
+        except angr.errors.SimValueError:
+            return None
+
+    def _matches_ioctl(self, state, ioctl):
+        found = state.globals.get('IoControlCode', None)
+        if found == ioctl:
+            return True
+
+        concrete = self._state_ioctl(state)
+        if concrete == ioctl:
+            state.globals['IoControlCode'] = ioctl
+            return True
+        return False
+
+    @staticmethod
+    def _detect_recursion(state):
+        callstack_func_addr = [c.func_addr for c in state.callstack]
+        return len(callstack_func_addr) != len(set(callstack_func_addr))
+
+    def step(self, simgr, stash='active', **kwargs):
+        simgr = simgr.step(stash=stash, **kwargs)
+
+        for state in list(simgr.active):
+            ioctl = self._state_ioctl(state)
+            if ioctl is None:
+                continue
+
+            state.globals['IoControlCode'] = ioctl
+            if ioctl not in self.ioctls:
+                self.ioctls.append(ioctl)
+                utils.print_info(f'collected IoControlCode {hex(ioctl)}')
+
+            for stash_name in ('active', 'deferred'):
+                if hasattr(simgr, stash_name):
+                    simgr.move(
+                        from_stash=stash_name,
+                        to_stash='_Drop',
+                        filter_func=lambda s, current_ioctl=ioctl: self._matches_ioctl(s, current_ioctl),
+                    )
+
+        if not globals.args.recursion:
+            for stash_name in self._stashes:
+                if hasattr(simgr, stash_name):
+                    simgr.move(from_stash=stash_name, to_stash='_Drop', filter_func=self._detect_recursion)
+
+        if len(simgr.unconstrained) > 0:
+            simgr.move(from_stash='unconstrained', to_stash='_Drop', filter_func=lambda _: True)
+
+        total = 0
+        for stash_name in self._stashes:
+            if hasattr(simgr, stash_name):
+                total += len(getattr(simgr, stash_name))
+
+        if total >= self._threshold or (self._total_timeout and time.time() - self.total_time > self._total_timeout):
+            if total >= self._threshold:
+                utils.print_info(f'State explosion detected while collecting IOCTLs, over {total} states: {simgr}')
+                self.state_exploded_bool = True
+            else:
+                utils.print_info(f'reach total timeout while collecting IOCTLs: {self._total_timeout} seconds')
+                self.timed_out_bool = True
+
+            for stash_name in self._stashes:
+                if hasattr(simgr, stash_name):
+                    simgr.move(from_stash=stash_name, to_stash='_Drop', filter_func=lambda _: True)
+
+        return simgr
+
+
 class ExplosionDetector(angr.exploration_techniques.ExplorationTechnique):
     def __init__(self, stashes=('active', 'deferred', 'errored'), threshold=1000):
         super(ExplosionDetector, self).__init__()

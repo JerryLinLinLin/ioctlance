@@ -1,3 +1,16 @@
+## Current Fork Notes (since `ece7aa0def1d9b8136cddeb8a32a5b4b59698539`)
+This fork adds Windows-native setup, broader generic BYOVD primitive coverage, and an opt-in per-IOCTL subprocess coordinator while preserving the existing Docker/Linux workflow.
+
+- Added `uv` project metadata (`pyproject.toml`, `uv.lock`, `.python-version`) so IOCTLance can be initialized and run locally on Windows with `uv sync` and `uv run python analysis/ioctlance.py ...`.
+- Removed the local Windows dependency on external `objdump`/binutils for opcode scanning by using Python/Capstone-based instruction inspection.
+- Improved IOCTL handler recovery with static DriverObject dispatch-store discovery before falling back to dynamic DriverEntry exploration.
+- Added generic IOCTL context and taint/provenance helpers for CTL_CODE decoding, transfer-method buffer mapping, buffer-size checks, and object/handle provenance.
+- Expanded sink coverage for BYOVD-relevant primitives including port I/O `in/out`, `rdmsr/wrmsr`, physical memory mapping, registry value/key mutation, file delete/tamper, process/job termination, and access/reachability metadata.
+- Reclassified noisy buffered `SystemBuffer` cases into size-aware findings where appropriate, while keeping true raw-pointer and missing-probe cases.
+- Added opt-in `--parallel-ioctls N` mode that discovers IOCTLs once, runs focused worker subprocesses for expensive fanout cases, merges JSON output, and adaptively stays monolithic on smaller drivers.
+- Added unit/regression coverage for CTL_CODE helpers, method buffer mapping, taint roots, range checks, provenance lookup, and parallel worker/merge helpers.
+- Regression-tested with `pcdhost.sys`, `wamsdk.sys`, `zamguard64.sys`, `AsIO64.sys`, and additional drivers under `C:\projects\sys_set`; new detection logic is generic and does not hardcode driver names, IOCTL values, or absolute addresses.
+
 # IOCTLance
 <p align="center">
   <img src="asset/ioctlance.jfif" width="30%">
@@ -68,7 +81,7 @@ pip install angr==9.2.18 ipython==8.5.0 ipdb==0.13.9
 # python3 analysis/ioctlance.py -h
 usage: ioctlance.py [-h] [-i IOCTLCODE] [-T TOTAL_TIMEOUT] [-t TIMEOUT] [-l LENGTH] [-b BOUND]
                     [-g GLOBAL_VAR] [-a ADDRESS] [-e EXCLUDE] [-o] [-r] [-c] [-d]
-                    path
+                    [--parallel-ioctls PARALLEL_IOCTLS] path
 
 positional arguments:
   path                  dir (including subdirectory) or file path to the driver(s) to analyze
@@ -97,6 +110,8 @@ optional arguments:
   -r, --recursion       do not kill state if detecting recursion (default False)
   -c, --complete        get complete base state (default False)
   -d, --debug           print debug info while analyzing (default False)
+  --parallel-ioctls PARALLEL_IOCTLS
+                        run discovered IoControlCodes in parallel subprocesses (default 0 disabled)
 ```
 
 

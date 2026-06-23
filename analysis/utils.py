@@ -333,6 +333,9 @@ def print_eval(state, upto):
     print(f'\teval (upto {upto}):\n\t\tIoControlCode: {IoControlCode}\n\t\tSystemBuffer: {SystemBuffer}\n\t\tInputBufferLength: {InputBufferLength}\n\t\tOutputBufferLength: {OutputBufferLength}')
 
 def print_vuln(title, description, state, parameters, others):
+    if getattr(globals, 'collecting_ioctls', False):
+        return
+
     # Validate the address.
     if state.addr < 0x1337:
         return
