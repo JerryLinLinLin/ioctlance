@@ -6,6 +6,15 @@ import globals
 import sys
 import json
 
+def normalize_capstone_operand(op_str):
+    op_str = (op_str or '').lower().replace('0x', '').replace(' ', '')
+    tokens = []
+    for token in op_str.split(','):
+        if token.endswith('h') and token[:-1] and token[0].isdigit() and all(c in '0123456789abcdef' for c in token[:-1]):
+            token = token[:-1]
+        tokens.append(token)
+    return ','.join(tokens)
+
 def tainted_buffer(s):
     # The tainted buffer contains only one symbolic variable.
     if len(s.variables) != 1:

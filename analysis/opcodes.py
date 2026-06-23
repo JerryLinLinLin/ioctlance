@@ -169,7 +169,7 @@ def popfw_hook(state):
 def indirect_jmp_hook(state):
     # Evaluate the indirect jmp address.
     mnemonic = globals.proj.factory.block(state.addr).capstone.insns[0].mnemonic
-    op = globals.proj.factory.block(state.addr).capstone.insns[0].op_str
+    op = utils.normalize_capstone_operand(globals.proj.factory.block(state.addr).capstone.insns[0].op_str)
     if op == 'rax' or op == 'rbx' or op == 'rcx' or op == 'rdx':
         if op == 'rax':
             jmp_addrs = state.solver.eval_upto(state.regs.rax, 0x20)

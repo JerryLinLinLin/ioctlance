@@ -25,6 +25,7 @@ import logging
 import os
 from io import StringIO
 from capstone import Cs, CS_ARCH_X86, CS_MODE_32, CS_MODE_64
+from capstone.x86_const import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 
 from angr.exploration_techniques.director import ExecuteAddressGoal
 import logging.config
@@ -39,6 +40,10 @@ def current_memory_usage():
     if resource is not None:
         return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return psutil.Process(os.getpid()).memory_info().rss // 1024
+
+
+def stash_summary(simgr):
+    return ', '.join(f'{name}={len(stash)}' for name, stash in simgr.stashes.items() if len(stash)) or 'empty'
 
 def fixup_import_symbols(state):
     globals.star_ps_process_type = fix_object_type_import(state, "PsProcessType", globals.ps_process_type)
@@ -107,7 +112,15 @@ def find_ioctl_handler():
             return True
 
     # Start symbolic execution to find the ioctl handler.
+    start_time = time.time()
+    last_progress_elapsed = 0
+    utils.print_info('start finding ioctl handler')
     for i in range(0x100000):
+        elapsed = time.time() - start_time
+        if globals.args.total_timeout and elapsed > globals.args.total_timeout:
+            utils.print_info(f'reach total timeout while finding ioctl handler: {globals.args.total_timeout} seconds')
+            break
+
         try:
             globals.simgr.step(num_inst=1)
         except Exception as e:
@@ -115,6 +128,11 @@ def find_ioctl_handler():
             globals.simgr.move(from_stash='active', to_stash='_Drop')
 
         utils.print_debug(f'simgr: {globals.simgr}\n\tactive: {globals.simgr.active}\n\tdeferred: {globals.simgr.deferred}\n\terrored: {globals.simgr.errored}\n\tdeadneded: {globals.simgr.deadended}')
+
+        elapsed = time.time() - start_time
+        if elapsed - last_progress_elapsed >= 30:
+            utils.print_info(f'ioctl handler discovery progress: {i + 1} steps, {round(elapsed)} seconds, {stash_summary(globals.simgr)}')
+            last_progress_elapsed = elapsed
         
         # If a state reach deadended, we check if the condition is satisfied with filter_func.
         globals.simgr.move(from_stash='deadended', to_stash='found', filter_func=filter_func)
@@ -134,6 +152,7 @@ def find_ioctl_handler():
         success_state = globals.simgr.found[0]
         return globals.ioctl_handler, success_state
     else:
+        utils.print_info(f'ioctl handler discovery ended with {stash_summary(globals.simgr)}')
         return globals.ioctl_handler, None
 
 def fix_object_type_import(state: angr.SimState, object_type_name: str, object_type_import):    
@@ -262,18 +281,21 @@ def find_hook_func():
     # Use signature to find memset and memcpy because they are not imported function in Windows kernel.
     memset_hook_address = None
     memcpy_hook_address = None
+
     for func_addr in globals.cfg.kb.functions:
         func = globals.cfg.kb.functions[func_addr]
 
         prefetchnta_count = 0
         for block in func.blocks:
             if len(block.capstone.insns) > 2:
-                if block.capstone.insns[0].mnemonic == 'movzx' and block.capstone.insns[0].op_str == 'edx, dl' and block.capstone.insns[1].mnemonic == 'movabs' and block.capstone.insns[1].op_str == 'r9, 0x101010101010101':
+                first = block.capstone.insns[0]
+                second = block.capstone.insns[1]
+                if first.mnemonic.lower() == 'movzx' and utils.normalize_capstone_operand(first.op_str) == 'edx,dl' and second.mnemonic.lower() in ('mov', 'movabs') and utils.normalize_capstone_operand(second.op_str) == 'r9,101010101010101':
                     memset_hook_address = func_addr
                     break
 
             for insn in block.capstone.insns:
-                if insn.mnemonic == 'prefetchnta':
+                if insn.mnemonic.lower() == 'prefetchnta':
                     prefetchnta_count += 1
         
         if prefetchnta_count >= 2:
@@ -308,6 +330,142 @@ def executable_regions():
     return regions
 
 
+def executable_address(addr):
+    return any(region.vaddr <= addr < region.vaddr + region.memsize for region in executable_regions())
+
+
+def valid_handler_address(addr):
+    obj = globals.proj.loader.main_object
+    return obj.min_addr <= addr < obj.max_addr and executable_address(addr) and globals.cfg.kb.functions.get(addr) is not None
+
+
+def reachable_function_addresses():
+    try:
+        entry_func = globals.cfg.kb.functions.floor_func(globals.proj.entry)
+    except (KeyError, ValueError):
+        return set(globals.cfg.kb.functions)
+
+    if not entry_func:
+        return set(globals.cfg.kb.functions)
+
+    callgraph = globals.cfg.kb.functions.callgraph
+    seen = set()
+    stack = [entry_func.addr]
+
+    while stack:
+        func_addr = stack.pop()
+        if func_addr in seen:
+            continue
+        seen.add(func_addr)
+
+        if not callgraph.has_node(func_addr):
+            continue
+        for successor in callgraph.successors(func_addr):
+            if successor not in seen and successor in globals.cfg.kb.functions:
+                stack.append(successor)
+
+    return seen or set(globals.cfg.kb.functions)
+
+
+def register_name(insn, reg):
+    return insn.insn.reg_name(reg).lower()
+
+
+def memory_target(insn, mem):
+    base = register_name(insn, mem.base) if mem.base else ''
+    index = register_name(insn, mem.index) if mem.index else ''
+
+    if base in ('rip', 'eip') and not index:
+        return insn.address + insn.size + mem.disp
+    if not base and not index:
+        return mem.disp
+    return None
+
+
+def update_static_register_values(insn, register_values):
+    mnemonic = insn.mnemonic.lower()
+    operands = insn.insn.operands
+
+    if mnemonic == 'call':
+        register_values.clear()
+        return
+
+    if not operands or operands[0].type != X86_OP_REG:
+        return
+
+    dst = register_name(insn, operands[0].reg)
+    value = None
+
+    if len(operands) >= 2 and mnemonic == 'lea' and operands[1].type == X86_OP_MEM:
+        value = memory_target(insn, operands[1].mem)
+    elif len(operands) >= 2 and mnemonic in ('mov', 'movabs'):
+        if operands[1].type == X86_OP_IMM:
+            value = operands[1].imm
+        elif operands[1].type == X86_OP_REG:
+            value = register_values.get(register_name(insn, operands[1].reg))
+
+    if value is not None:
+        register_values[dst] = value
+    elif mnemonic not in ('cmp', 'test'):
+        register_values.pop(dst, None)
+
+
+def static_dispatch_store_target(insn, ioctl_offset, register_values):
+    mnemonic = insn.mnemonic.lower()
+    operands = insn.insn.operands
+
+    if mnemonic not in ('mov', 'movabs') or len(operands) < 2:
+        return None
+
+    dst, src = operands[0], operands[1]
+    if dst.type != X86_OP_MEM:
+        return None
+
+    mem = dst.mem
+    if not mem.base or mem.index or mem.disp != ioctl_offset:
+        return None
+
+    if src.type == X86_OP_IMM:
+        target = src.imm
+    elif src.type == X86_OP_REG:
+        target = register_values.get(register_name(insn, src.reg))
+    else:
+        return None
+
+    if target and valid_handler_address(target):
+        return target
+    return None
+
+
+def find_static_ioctl_handler():
+    ioctl_offset = 0xe0 if globals.proj.arch.name == archinfo.ArchAMD64.name else 0x70
+    candidates = []
+
+    for func_addr in reachable_function_addresses():
+        func = globals.cfg.kb.functions.get(func_addr)
+        if not func:
+            continue
+
+        for block in func.blocks:
+            register_values = {}
+            for insn in block.capstone.insns:
+                target = static_dispatch_store_target(insn, ioctl_offset, register_values)
+                if target:
+                    candidates.append((target, insn.address, func_addr))
+                update_static_register_values(insn, register_values)
+
+    unique_handlers = sorted(set(candidate[0] for candidate in candidates))
+    if len(unique_handlers) == 1:
+        target, store_addr, func_addr = candidates[0]
+        utils.print_info(f'statically recovered ioctl handler {hex(target)} from store {hex(store_addr)} in function {hex(func_addr)}')
+        return target
+
+    if len(unique_handlers) > 1:
+        utils.print_info('static ioctl handler scan found multiple candidates: ' + ', '.join(hex(handler) for handler in unique_handlers))
+
+    return 0
+
+
 def format_instruction(insn):
     op_str = f' {insn.op_str}' if insn.op_str else ''
     return f'{insn.address:x}:\t{bytes(insn.bytes).hex(" ")}\t{insn.mnemonic}{op_str}'
@@ -315,7 +473,7 @@ def format_instruction(insn):
 
 def hook_target_instruction(insn):
     mnemonic = insn.mnemonic.lower()
-    op_str = insn.op_str.lower()
+    op_str = utils.normalize_capstone_operand(insn.op_str)
     addr = insn.address
     size = insn.size
 
@@ -371,6 +529,7 @@ def find_targets(_driver_path):
         utils.print_error(f'unsupported architecture for opcode scanning: {globals.proj.arch.name}')
         return
 
+    hooked_count = 0
     for region in executable_regions():
         try:
             code = globals.proj.loader.memory.load(region.vaddr, region.memsize)
@@ -379,7 +538,10 @@ def find_targets(_driver_path):
             continue
 
         for insn in disassembler.disasm(code, region.vaddr):
-            hook_target_instruction(insn)
+            if hook_target_instruction(insn):
+                hooked_count += 1
+
+    utils.print_info(f'hooked {hooked_count} target opcode instructions')
 
 
 def analyze_driver(driver_path):
@@ -489,7 +651,7 @@ def analyze_driver(driver_path):
     for indirect_jump in globals.cfg.indirect_jumps:
         indirect_jum_ins_addr = globals.cfg.indirect_jumps[indirect_jump].ins_addr
         if len(globals.proj.factory.block(indirect_jum_ins_addr).capstone.insns):
-            op = globals.proj.factory.block(indirect_jum_ins_addr).capstone.insns[0].op_str
+            op = utils.normalize_capstone_operand(globals.proj.factory.block(indirect_jum_ins_addr).capstone.insns[0].op_str)
             if op == 'rax' or op == 'rbx' or op == 'rcx' or op == 'rdx':
                 utils.print_debug(f'indirect jmp {hex(globals.cfg.indirect_jumps[indirect_jump].ins_addr)}')
                 globals.proj.hook(globals.cfg.indirect_jumps[indirect_jump].ins_addr, opcodes.indirect_jmp_hook, 0)
@@ -509,6 +671,11 @@ def analyze_driver(driver_path):
         # Find and return the address of ioctl handler by traversing DriverEntry and monitorirng ioctl handler.
         if globals.args.address:
             ioctl_handler, ioctl_handler_state = int(globals.args.address, 16), None
+        elif not globals.args.complete:
+            ioctl_handler = find_static_ioctl_handler()
+            ioctl_handler_state = None
+            if not ioctl_handler:
+                ioctl_handler, ioctl_handler_state = find_ioctl_handler()
         else:
             ioctl_handler, ioctl_handler_state = find_ioctl_handler()
 
