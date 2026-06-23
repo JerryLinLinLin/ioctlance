@@ -12,6 +12,10 @@ class HookIoStartPacket(angr.SimProcedure):
 
 class HookIoCreateDevice(angr.SimProcedure):
     def run(self, DriverObject, DeviceExtensionSize, DeviceName, DeviceType, DeviceCharacteristics, Exclusive, DeviceObject):
+        reachability = globals.basic_info.setdefault('reachability', {})
+        reachability['io_create_device_without_security_descriptor'] = True
+        reachability['exclusive'] = str(Exclusive)
+
         # Initialize device object.
         devobjaddr = utils.next_base_addr()
         self.state.globals['device_object_addr'] = devobjaddr
@@ -42,6 +46,9 @@ class HookIoCreateDevice(angr.SimProcedure):
 
 class HookIoCreateSymbolicLink(angr.SimProcedure):
     def run(self, SymbolicLinkName, DeviceName):
+        reachability = globals.basic_info.setdefault('reachability', {})
+        reachability['symbolic_link_created'] = True
+
         # Retrieve the symbolic link name.
         device_name_str = utils.read_buffer_from_unicode_string(self.state, DeviceName)
         if (device_name_str == "") or (device_name_str is None):
@@ -174,6 +181,12 @@ class HookMmGetSystemRoutineAddress(angr.SimProcedure):
             "ZwQueryInformationProcess": HookZwQueryInformationProcess,
             "RtlQueryRegistryValuesEx": HookRtlQueryRegistryValues,
             "RtlQueryRegistryValues": HookRtlQueryRegistryValues,
+            "ZwSetValueKey": HookZwSetValueKey,
+            "ZwDeleteValueKey": HookZwDeleteValueKey,
+            "ZwSetInformationFile": HookZwSetInformationFile,
+            "ZwCreateJobObject": HookZwCreateJobObject,
+            "ZwAssignProcessToJobObject": HookZwAssignProcessToJobObject,
+            "ZwTerminateJobObject": HookZwTerminateJobObject,
         }
 
         for name, proc in hooks.items():
@@ -210,10 +223,104 @@ class HookProbeForWrite(angr.SimProcedure):
                 ret_addr = hex(self.state.callstack.ret_addr)
                 self.state.globals['tainted_ProbeForWrite'] += (str(target_base), )
 
+_ADDRESS_SWEEP_REGS = {
+    'rax': ('rax', 'eax', 'ax', 'al'),
+    'rbx': ('rbx', 'ebx', 'bx', 'bl'),
+    'rcx': ('rcx', 'ecx', 'cx', 'cl'),
+    'rdx': ('rdx', 'edx', 'dx', 'dl'),
+    'rsi': ('rsi', 'esi', 'si', 'sil'),
+    'rdi': ('rdi', 'edi', 'di', 'dil'),
+    'r8': ('r8', 'r8d', 'r8w', 'r8b'),
+    'r9': ('r9', 'r9d', 'r9w', 'r9b'),
+}
+_ADDRESS_SWEEP_REG_BY_ALIAS = {
+    alias: canonical
+    for canonical, aliases in _ADDRESS_SWEEP_REGS.items()
+    for alias in aliases
+}
+
+def _parse_immediate_operand(operand):
+    operand = operand.strip().lower()
+    if operand.startswith('0x'):
+        return int(operand, 16)
+    if operand.endswith('h') and all(c in '0123456789abcdef' for c in operand[:-1]):
+        return int(operand[:-1], 16)
+    if operand.isdigit():
+        return int(operand, 10)
+    return None
+
+def _linear_instructions(addr, size=0x120):
+    try:
+        data = bytes(globals.proj.loader.memory.load(addr, size))
+        return list(globals.proj.arch.capstone.disasm(data, addr))
+    except Exception:
+        try:
+            return globals.proj.factory.block(addr, size=size).capstone.insns
+        except Exception:
+            return []
+
+def _regs_holding_address(state, checked_address):
+    regs = []
+    for reg_name in _ADDRESS_SWEEP_REGS:
+        try:
+            reg_value = state.solver.eval(getattr(state.regs, reg_name))
+        except Exception:
+            continue
+        if reg_value == checked_address or (reg_value & 0xffffffff) == (checked_address & 0xffffffff):
+            regs.append(reg_name)
+    return regs
+
+def _infer_attached_sweep_exit(state, checked_address, candidate_regs):
+    try:
+        ret_addr = state.solver.eval(state.callstack.ret_addr)
+    except Exception:
+        ret_addr = state.callstack.ret_addr
+
+    for insn in _linear_instructions(ret_addr):
+        if getattr(insn, 'mnemonic', '').lower() != 'cmp':
+            continue
+
+        operands = [op.strip().lower() for op in getattr(insn, 'op_str', '').split(',')]
+        if len(operands) != 2:
+            continue
+
+        for reg_operand, imm_operand in (operands, reversed(operands)):
+            reg_name = _ADDRESS_SWEEP_REG_BY_ALIAS.get(reg_operand)
+            if reg_name not in candidate_regs:
+                continue
+
+            limit = _parse_immediate_operand(imm_operand)
+            if limit is not None and limit >= checked_address:
+                return limit + 1
+    return None
+
+def _fast_forward_attached_address_sweep(state, VirtualAddress):
+    try:
+        checked_address = state.solver.eval(VirtualAddress)
+    except Exception:
+        return False
+
+    candidate_regs = _regs_holding_address(state, checked_address)
+    if not candidate_regs:
+        return False
+
+    sweep_exit = _infer_attached_sweep_exit(state, checked_address, candidate_regs)
+    if sweep_exit is None or checked_address > sweep_exit:
+        return False
+
+    for reg_name in candidate_regs:
+        setattr(state.regs, reg_name, claripy.BVV(sweep_exit, state.arch.bits))
+    return True
+
 class HookMmIsAddressValid(angr.SimProcedure):
     # Tag the tainted buffer that is validated with MmIsAddressValid.
     def run(self, VirtualAddress):
         if globals.phase == 2:
+            if self.state.globals.get('tainted_process_context_changing', ()):
+                utils.print_debug(f'MmIsAddressValid in tainted process context: {VirtualAddress}')
+                if _fast_forward_attached_address_sweep(self.state, VirtualAddress):
+                    return 0
+                return 1
             if 'tainted_MmIsAddressValid' in self.state.globals and utils.tainted_buffer(VirtualAddress):
                 asts = [i for i in VirtualAddress.children_asts()]
                 target_base = asts[0] if len(asts) > 1 else VirtualAddress
@@ -405,8 +512,15 @@ class HookZwOpenProcess(angr.SimProcedure):
     def run(self, ProcessHandle, DesiredAccess, ObjectAttributes, ClientId):
         if globals.phase == 2:
             # Resolve ClientId and Attrbutes of ObjectAttributes.
-            cid = self.state.mem[ClientId].struct._CLIENT_ID.resolved
-            Attributes = self.state.mem[ObjectAttributes].struct._OBJECT_ATTRIBUTES.Attributes.resolved
+            try:
+                cid = self.state.mem[ClientId].struct._CLIENT_ID.resolved
+                unique_process = cid.UniqueProcess
+            except Exception:
+                unique_process = ClientId
+            try:
+                Attributes = self.state.mem[ObjectAttributes].struct._OBJECT_ATTRIBUTES.Attributes.resolved
+            except Exception:
+                Attributes = claripy.BVV(0, 32)
 
             handle = claripy.BVS(f"ZwOpenProcess_{hex(self.state.callstack.ret_addr)}", self.state.arch.bits)
             self.state.memory.store(ProcessHandle, handle, self.state.arch.bytes, endness=self.state.arch.memory_endness, disable_actions=True, inspect=False)
@@ -416,10 +530,18 @@ class HookZwOpenProcess(angr.SimProcedure):
             tmp_state.solver.add(Attributes & 1024 == 0)
 
             # Check if we can control the parameters of ZwOpenProcess.
-            if tmp_state.satisfiable() and (utils.tainted_buffer(ClientId) or utils.tainted_buffer(cid.UniqueProcess)):
+            if tmp_state.satisfiable() and (utils.tainted_buffer(ClientId) or utils.tainted_buffer(unique_process)):
                 ret_addr = hex(self.state.callstack.ret_addr)
                 self.state.globals['tainted_handles'] += (str(handle), )
-                utils.print_vuln('controllable process handle', 'ZwOpenProcess - ClientId controllable', self.state, {'ClientId': str(ClientId), 'ClientId.UniqueProcess': str(cid.UniqueProcess)}, {'return address': ret_addr})
+                utils.record_handle(
+                    self.state,
+                    handle,
+                    'process',
+                    'ZwOpenProcess',
+                    True,
+                    {'ClientId': str(ClientId), 'ClientId.UniqueProcess': str(unique_process)},
+                )
+                utils.print_vuln('controllable process handle', 'ZwOpenProcess - ClientId controllable', self.state, {'ClientId': str(ClientId), 'ClientId.UniqueProcess': str(unique_process)}, {'return address': ret_addr})
         
         return 0
 
@@ -432,6 +554,14 @@ class HookPsLookupProcessByProcessId(angr.SimProcedure):
                 eprocess = claripy.BVS(f"PsLookupProcessByProcessId_{ret_addr}", self.state.arch.bits)
                 self.state.memory.store(Process, eprocess, self.state.arch.bytes, endness=self.state.arch.memory_endness, disable_actions=True, inspect=False)
                 self.state.globals['tainted_eprocess'] += (str(eprocess), )
+                utils.record_object(
+                    self.state,
+                    eprocess,
+                    'process',
+                    'PsLookupProcessByProcessId',
+                    True,
+                    {'ProcessId': str(ProcessId)},
+                )
         return 0
 
 class HookObOpenObjectByPointer(angr.SimProcedure):
@@ -445,16 +575,105 @@ class HookObOpenObjectByPointer(angr.SimProcedure):
             tmp_state = self.state.copy()
             tmp_state.solver.add(HandleAttributes & 1024 == 0)
             # Check if we can control the parameters of ObOpenObjectByPointer.
-            if tmp_state.satisfiable() and ((str(Object) in self.state.globals['tainted_eprocess']) or utils.tainted_buffer(Object)):
+            object_is_known_process = (
+                str(Object) in self.state.globals['tainted_eprocess']
+                or utils.object_is_user_controlled(self.state, Object, 'process')
+            )
+            raw_process_pointer = False
+            if utils.tainted_buffer(Object) and globals.star_ps_process_type is not None:
+                raw_process_state = self.state.copy()
+                raw_process_state.solver.add(ObjectType != globals.star_ps_process_type)
+                raw_process_pointer = not raw_process_state.satisfiable()
+
+            if tmp_state.satisfiable() and (object_is_known_process or raw_process_pointer):
                 self.state.globals['tainted_handles'] += (str(handle), )
+                utils.record_handle(
+                    self.state,
+                    handle,
+                    'process',
+                    'ObOpenObjectByPointer',
+                    True,
+                    {'Object': str(Object), 'HandleAttributes': str(HandleAttributes)},
+                )
                 utils.print_vuln('controllable process handle', 'ObOpenObjectByPointer - Object controllable', self.state, {'Object': str(Object), 'Handle': str(Handle)}, {'return address': ret_addr})
         return 0
 
 class HookZwTerminateProcess(angr.SimProcedure):
     def run(self, ProcessHandle, ExitStatus):
         ret_addr = hex(self.state.callstack.ret_addr)
-        if str(ProcessHandle) in self.state.globals['tainted_handles']:
+        if str(ProcessHandle) in self.state.globals['tainted_handles'] or utils.handle_is_user_controlled(self.state, ProcessHandle, 'process'):
             utils.print_vuln('arbitrary process termination', 'ZwTerminateProcess - handle controllable', self.state, {'ProcessHandle': str(ProcessHandle)}, {'return address': ret_addr})
+            return 0xC0000001
+        return 0
+
+class HookZwCreateJobObject(angr.SimProcedure):
+    def run(self, JobHandle, DesiredAccess, ObjectAttributes):
+        if globals.phase != 2:
+            return 0
+
+        ret_addr = hex(self.state.callstack.ret_addr)
+        handle = claripy.BVS(f"ZwCreateJobObject_{ret_addr}", self.state.arch.bits)
+        self.state.memory.store(JobHandle, handle, self.state.arch.bytes, endness=self.state.arch.memory_endness, disable_actions=True, inspect=False)
+        utils.record_handle(self.state, handle, 'job', 'ZwCreateJobObject', False, {'DesiredAccess': str(DesiredAccess)})
+        return 0
+
+class HookZwAssignProcessToJobObject(angr.SimProcedure):
+    def run(self, JobHandle, ProcessHandle):
+        if globals.phase != 2:
+            return 0
+
+        if utils.handle_is_user_controlled(self.state, ProcessHandle, 'process') or str(ProcessHandle) in self.state.globals.get('tainted_handles', ()):
+            utils.record_handle(
+                self.state,
+                JobHandle,
+                'job',
+                'ZwAssignProcessToJobObject',
+                True,
+                {'ProcessHandle': str(ProcessHandle)},
+            )
+        return 0
+
+class HookZwTerminateJobObject(angr.SimProcedure):
+    def run(self, JobHandle, ExitStatus):
+        if globals.phase != 2:
+            return 0
+
+        ret_addr = hex(self.state.callstack.ret_addr)
+        if utils.handle_is_user_controlled(self.state, JobHandle, 'job'):
+            utils.print_vuln('arbitrary process termination', 'ZwTerminateJobObject - assigned process handle controllable', self.state, {'JobHandle': str(JobHandle), 'ExitStatus': str(ExitStatus)}, {'return address': ret_addr})
+        return 0
+
+def _stack_like_address(state, addr):
+    try:
+        value = state.solver.eval(addr)
+    except Exception:
+        return False
+    return 0x700000000000000 <= value <= 0x800000000000000
+
+class HookMemset(angr.SimProcedure):
+    def run(self, dest, char, size):
+        ret_addr = hex(self.state.callstack.ret_addr)
+
+        if globals.phase == 2 and self.state.globals.get('tainted_process_context_changing', ()) and not _stack_like_address(self.state, dest):
+            utils.print_debug(f'skip memset into modeled attached process memory: dest={dest}, size={size}, return={ret_addr}')
+            return dest
+
+        size_min = self.state.solver.min(size)
+        if size_min > 0x1000:
+            size_min = 0x1000
+        elif getattr(size, 'symbolic', False) and size_min < 0x10:
+            tmp_state = self.state.copy()
+            tmp_state.solver.add(size == 0x10)
+            if tmp_state.satisfiable():
+                size_min = 0x10
+
+        suppress_old = self.state.globals.get('suppress_buffer_access_vulns', False)
+        self.state.globals['suppress_buffer_access_vulns'] = True
+        try:
+            angr.procedures.SIM_PROCEDURES['libc']['memset'](cc=self.cc).execute(self.state, arguments=(dest, char, size_min))
+        finally:
+            self.state.globals['suppress_buffer_access_vulns'] = suppress_old
+        return dest
     
 class HookMemcpy(angr.SimProcedure):
     def run(self, dest, src, size):
@@ -487,7 +706,12 @@ class HookMemcpy(angr.SimProcedure):
             if tmp_state.satisfiable():
                 size_min = 0x10
 
-        angr.procedures.SIM_PROCEDURES['libc']['memcpy'](cc=self.cc).execute(self.state, arguments=(dest, src, size_min))
+        suppress_old = self.state.globals.get('suppress_buffer_access_vulns', False)
+        self.state.globals['suppress_buffer_access_vulns'] = True
+        try:
+            angr.procedures.SIM_PROCEDURES['libc']['memcpy'](cc=self.cc).execute(self.state, arguments=(dest, src, size_min))
+        finally:
+            self.state.globals['suppress_buffer_access_vulns'] = suppress_old
 
         return 0
 
@@ -495,15 +719,32 @@ class HookZwDeleteFile(angr.SimProcedure):
     def run(self, ObjectAttributes):
         if globals.phase == 2:
             # Check if we can control the parameters of ZwDeleteFile.
-            utils.analyze_ObjectAttributes('ZwDeleteFile', self.state, ObjectAttributes)
+            info = utils.analyze_ObjectAttributes('ZwDeleteFile', self.state, ObjectAttributes)
+            if info['force_access_check_absent_possible'] and info['user_controlled']:
+                ret_addr = hex(self.state.callstack.ret_addr)
+                utils.print_vuln('dangerous file operation', 'ZwDeleteFile - ObjectName controllable', self.state, {'ObjectAttributes': info}, {'return address': ret_addr})
 
         return 0
+
+def _open_named_handle(state, out_handle_ptr, object_attributes, kind, source, desired_access=None):
+    ret_addr = hex(state.callstack.ret_addr)
+    handle = claripy.BVS(f"{source}_{ret_addr}", state.arch.bits)
+    state.memory.store(out_handle_ptr, handle, state.arch.bytes, endness=state.arch.memory_endness, disable_actions=True, inspect=False)
+
+    info = utils.analyze_ObjectAttributes(source, state, object_attributes)
+    controlled = bool(info['user_controlled'] and info['force_access_check_absent_possible'])
+    details = {'ObjectAttributes': info}
+    if desired_access is not None:
+        details['DesiredAccess'] = str(desired_access)
+
+    utils.record_handle(state, handle, kind, source, controlled, details)
+    return handle, info
 
 class HookZwOpenFile(angr.SimProcedure):
     def run(self, FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock, ShareAccess, OpenOptions):
         if globals.phase == 2:
             # Check if we can control the parameters of ZwOpenFile.
-            utils.analyze_ObjectAttributes('ZwOpenFile', self.state, ObjectAttributes)
+            _open_named_handle(self.state, FileHandle, ObjectAttributes, 'file', 'ZwOpenFile', DesiredAccess)
 
         return 0
 
@@ -511,7 +752,7 @@ class HookZwCreateFile(angr.SimProcedure):
     def run(self, FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock, AllocationSize, FileAttributes, ShareAccess, CreateDisposition, CreateOptions, EaBuffer, EaLength):
         if globals.phase == 2:
             # Check if we can control the parameters of ZwCreateFile.
-            utils.analyze_ObjectAttributes('ZwCreateFile', self.state, ObjectAttributes)
+            _open_named_handle(self.state, FileHandle, ObjectAttributes, 'file', 'ZwCreateFile', DesiredAccess)
 
         return 0
     
@@ -523,7 +764,7 @@ class HookIoCreateFile(angr.SimProcedure):
     def run(self, FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock, AllocationSize, FileAttributes, ShareAccess, Disposition, CreateOptions, EaBuffer, EaLength, CreateFileType, InternalParameters, Options):
         if globals.phase == 2:
             # Check if we can control the parameters of IoCreateFile.
-            utils.analyze_ObjectAttributes('IoCreateFile', self.state, ObjectAttributes)
+            _open_named_handle(self.state, FileHandle, ObjectAttributes, 'file', 'IoCreateFile', DesiredAccess)
 
         return 0
 
@@ -531,7 +772,7 @@ class HookIoCreateFileEx(angr.SimProcedure):
     def run(self, FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock, AllocationSize, FileAttributes, ShareAccess, Disposition, CreateOptions, EaBuffer, EaLength, CreateFileType, InternalParameters, Options, DriverContext):
         if globals.phase == 2:
             # Check if we can control the parameters of IoCreateFileEx.
-            utils.analyze_ObjectAttributes('IoCreateFileEx', self.state, ObjectAttributes)
+            _open_named_handle(self.state, FileHandle, ObjectAttributes, 'file', 'IoCreateFileEx', DesiredAccess)
 
         return 0
     
@@ -539,7 +780,7 @@ class HookIoCreateFileSpecifyDeviceObjectHint(angr.SimProcedure):
     def run(self, FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock, AllocationSize, FileAttributes, ShareAccess, Disposition, CreateOptions, EaBuffer, EaLength, CreateFileType, InternalParameters, Options, DeviceObject):
         if globals.phase == 2:
             # Check if we can control the parameters of IoCreateFileSpecifyDeviceObjectHint.
-            utils.analyze_ObjectAttributes('IoCreateFileSpecifyDeviceObjectHint', self.state, ObjectAttributes)
+            _open_named_handle(self.state, FileHandle, ObjectAttributes, 'file', 'IoCreateFileSpecifyDeviceObjectHint', DesiredAccess)
 
         return 0
 
@@ -549,21 +790,107 @@ class HookZwQueryInformationFile(angr.SimProcedure):
         isb = self.state.mem[IoStatusBlock].struct._IO_STATUS_BLOCK
         isb.u.Status = 0
         isb.Information = utils.next_base_addr()
-        if self.state.solver.eval(FileInformationClass) == 9:
-            fi = self.state.mem[FileInformation].struct._FILE_NAME_INFORMATION
-            fi.FileNameLength = 0x10
+        try:
+            if self.state.solver.eval(FileInformationClass) == 9:
+                fi = self.state.mem[FileInformation].struct._FILE_NAME_INFORMATION
+                fi.FileNameLength = 0x10
+        except Exception:
+            pass
+        return 0
+
+class HookZwSetInformationFile(angr.SimProcedure):
+    def run(self, FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass):
+        if globals.phase != 2:
+            return 0
+
+        tmp_state = self.state.copy()
+        try:
+            tmp_state.solver.add(FileInformationClass == utils.FILE_DISPOSITION_INFORMATION)
+            class_can_delete = tmp_state.satisfiable()
+        except Exception:
+            class_can_delete = False
+
+        delete_file_possible = True
+        try:
+            delete_file = self.state.memory.load(FileInformation, 1, disable_actions=True, inspect=False)
+            tmp_state = self.state.copy()
+            tmp_state.solver.add(delete_file != 0)
+            delete_file_possible = tmp_state.satisfiable()
+        except Exception:
+            delete_file = ''
+
+        if class_can_delete and delete_file_possible and utils.handle_is_user_controlled(self.state, FileHandle, 'file'):
+            ret_addr = hex(self.state.callstack.ret_addr)
+            utils.print_vuln(
+                'dangerous file operation',
+                'ZwSetInformationFile - FileDispositionInformation on controllable file',
+                self.state,
+                {'FileHandle': str(FileHandle), 'FileInformationClass': str(FileInformationClass), 'DeleteFile': str(delete_file)},
+                {'return address': ret_addr},
+            )
         return 0
     
 class HookZwCreateKey(angr.SimProcedure):
     def run(self, KeyHandle, DesiredAccess, ObjectAttributes, TitleIndex, Class, CreateOptions, Disposition):
+        if globals.phase == 2:
+            _open_named_handle(self.state, KeyHandle, ObjectAttributes, 'registry_key', 'ZwCreateKey', DesiredAccess)
         return 0
     
 class HookZwOpenKey(angr.SimProcedure):
     def run(self, KeyHandle, DesiredAccess, ObjectAttributes):
+        if globals.phase == 2:
+            _open_named_handle(self.state, KeyHandle, ObjectAttributes, 'registry_key', 'ZwOpenKey', DesiredAccess)
+        return 0
+
+class HookZwSetValueKey(angr.SimProcedure):
+    def run(self, KeyHandle, ValueName, TitleIndex, Type, Data, DataSize):
+        if globals.phase != 2:
+            return 0
+
+        key_controlled = utils.handle_is_user_controlled(self.state, KeyHandle, 'registry_key')
+        value_controlled = utils.unicode_string_user_controlled(self.state, ValueName)
+        type_controlled = utils.is_user_controlled(Type)
+        data_controlled = utils.is_user_controlled(Data)
+        data_size_controlled = utils.is_user_controlled(DataSize)
+
+        if key_controlled or value_controlled:
+            ret_addr = hex(self.state.callstack.ret_addr)
+            utils.print_vuln(
+                'controllable registry value write',
+                'ZwSetValueKey - key/value/data controllable',
+                self.state,
+                {
+                    'KeyHandle': str(KeyHandle),
+                    'ValueName': str(ValueName),
+                    'Type': str(Type),
+                    'Data': str(Data),
+                    'DataSize': str(DataSize),
+                    'controlled': {
+                        'key': key_controlled,
+                        'value_name': value_controlled,
+                        'type': type_controlled,
+                        'data': data_controlled,
+                        'data_size': data_size_controlled,
+                    },
+                },
+                {'return address': ret_addr},
+            )
         return 0
     
 class HookZwDeleteValueKey(angr.SimProcedure):
     def run(self, KeyHandle, ValueName):
+        if globals.phase == 2:
+            key_controlled = utils.handle_is_user_controlled(self.state, KeyHandle, 'registry_key')
+            value_controlled = utils.unicode_string_user_controlled(self.state, ValueName)
+            if key_controlled or value_controlled:
+                ret_addr = hex(self.state.callstack.ret_addr)
+                utils.print_vuln(
+                    'controllable registry value delete',
+                    'ZwDeleteValueKey - key/value controllable',
+                    self.state,
+                    {'KeyHandle': str(KeyHandle), 'ValueName': str(ValueName), 'controlled': {'key': key_controlled, 'value_name': value_controlled}},
+                    {'return address': ret_addr},
+                )
         return 0
     
 class HookZwQueryValueKey(angr.SimProcedure):
@@ -615,7 +942,7 @@ class HookKeStackAttachProcess(angr.SimProcedure):
         ret_addr = hex(self.state.callstack.ret_addr)
 
         # Check if the eprocess is tainted (from the PsLookupProcessByProcessId)
-        if ('tainted_eprocess' in self.state.globals) and (str(PROCESS) in self.state.globals['tainted_eprocess']):
+        if ('tainted_eprocess' in self.state.globals) and (str(PROCESS) in self.state.globals['tainted_eprocess'] or utils.object_is_user_controlled(self.state, PROCESS, 'process')):
             # The "process" element was tainted, so we consider it tainted also in this function.
             # In addition, we can consider that the process context is mutating by creating a new global variable.
             # Adding the tainted PROCESS to the global variable to track changes in the process context.
@@ -627,6 +954,15 @@ class HookKeStackAttachProcess(angr.SimProcedure):
 
         return 0
 
+class HookKeAttachProcess(angr.SimProcedure):
+    def run(self, PROCESS):
+        if globals.phase != 2:
+            return 0
+
+        if ('tainted_eprocess' in self.state.globals) and (str(PROCESS) in self.state.globals['tainted_eprocess'] or utils.object_is_user_controlled(self.state, PROCESS, 'process')):
+            self.state.globals['tainted_process_context_changing'] += (str(PROCESS), )
+        return 0
+
 class HookObReferenceObjectByHandle(angr.SimProcedure):
     # Trace the handle opened by ObReferenceObjectByHandle.
     def run(self, Handle, DesiredAccess, ObjectType, AccessMode, Object, HandleInformation):
@@ -635,8 +971,16 @@ class HookObReferenceObjectByHandle(angr.SimProcedure):
         self.state.memory.store(Object, object, self.state.arch.bytes, endness=self.state.arch.memory_endness, disable_actions=True, inspect=False)
 
         # With a tainted handle referencing a process, we propagate the taint to the newly created "object"
-        if (globals.star_ps_process_type is not None) and self.state.solver.eval(ObjectType == globals.star_ps_process_type) and utils.tainted_buffer(Handle):
+        if (globals.star_ps_process_type is not None) and self.state.solver.eval(ObjectType == globals.star_ps_process_type) and (utils.tainted_buffer(Handle) or utils.handle_is_user_controlled(self.state, Handle, 'process')):
             self.state.globals['tainted_eprocess'] += (str(object), )
+            utils.record_object(
+                self.state,
+                object,
+                'process',
+                'ObReferenceObjectByHandle',
+                True,
+                {'Handle': str(Handle), 'DesiredAccess': str(DesiredAccess)},
+            )
         return 0
 
 class HookRtlQueryRegistryValues(angr.SimProcedure):

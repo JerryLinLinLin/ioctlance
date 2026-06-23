@@ -194,6 +194,9 @@ def hunting(driver_base_state: angr.SimState, ioctl_handler_addr):
     driver_base_state.globals['tainted_handles'] = ()
     driver_base_state.globals['tainted_objects'] = ()
     driver_base_state.globals['tainted_process_context_changing'] = ()
+    driver_base_state.globals['handle_provenance'] = ()
+    driver_base_state.globals['object_provenance'] = ()
+    driver_base_state.globals['ioctl_context'] = {}
     
     state: angr.SimState = globals.proj.factory.call_state(ioctl_handler_addr, device_object_addr, globals.irp_addr, cc=globals.mycc,
                                                    base_state=driver_base_state)
@@ -205,6 +208,8 @@ def hunting(driver_base_state: angr.SimState, ioctl_handler_addr):
     globals.SystemBuffer = claripy.BVS('SystemBuffer', state.arch.bits)
     globals.Type3InputBuffer = claripy.BVS('Type3InputBuffer', state.arch.bits)
     globals.UserBuffer = claripy.BVS('UserBuffer', state.arch.bits)
+    globals.MdlAddress = claripy.BVS('MdlAddress', state.arch.bits)
+    globals.DirectIoBuffer = claripy.BVS('DirectIoBuffer', state.arch.bits)
     
     while len(state.inspect._breakpoints['mem_write']) > 0:
         state.inspect._breakpoints['mem_write'].pop()
@@ -226,6 +231,7 @@ def hunting(driver_base_state: angr.SimState, ioctl_handler_addr):
     state.mem[globals.irp_addr].IRP.Tail.Overlay.s.u.CurrentStackLocation = globals.irsp_addr
     state.mem[globals.irp_addr].IRP.AssociatedIrp.SystemBuffer = globals.SystemBuffer
     state.mem[globals.irp_addr].IRP.UserBuffer = globals.UserBuffer
+    state.mem[globals.irp_addr].IRP.MdlAddress = globals.MdlAddress
     state.mem[globals.irp_addr].IRP.RequestorMode = 1
     state.mem[globals.irsp_addr].IO_STACK_LOCATION.MajorFunction = 14
     state.mem[globals.irsp_addr].IO_STACK_LOCATION.MinorFunction = minor_func
@@ -304,7 +310,7 @@ def find_hook_func():
     # memset and memcpy are compiled as a function in a complicated way, so we have to find and hook them.
     if memset_hook_address:
         utils.print_debug(f'memset_hook_address: {hex(memset_hook_address)}')
-        globals.proj.hook(memset_hook_address, angr.procedures.SIM_PROCEDURES['libc']['memset'](cc=globals.mycc))
+        globals.proj.hook(memset_hook_address, hooks.HookMemset(cc=globals.mycc))
     if memcpy_hook_address:
         utils.print_debug(f'memcpy_hook_address: {hex(memcpy_hook_address)}')
         globals.proj.hook(memcpy_hook_address, hooks.HookMemcpy(cc=globals.mycc))
@@ -479,10 +485,14 @@ def hook_target_instruction(insn):
 
     if mnemonic == 'out' and op_str.startswith('dx,'):
         globals.proj.hook(addr, opcodes.out_hook, size)
+    elif mnemonic == 'in' and op_str.endswith(',dx'):
+        globals.proj.hook(addr, opcodes.in_hook, size)
     elif mnemonic.startswith('int'):
         globals.proj.hook(addr, opcodes.int_hook, size)
     elif mnemonic == 'wrmsr':
         globals.proj.hook(addr, opcodes.wrmsr_hook, size)
+    elif mnemonic == 'rdmsr':
+        globals.proj.hook(addr, opcodes.rdmsr_hook, size)
     elif 'lock' in mnemonic and 'inc' not in mnemonic and 'dec' not in mnemonic:
         globals.proj.hook(addr, opcodes.lock_hook, size)
     elif mnemonic == 'rep movsb':
@@ -543,6 +553,59 @@ def find_targets(_driver_path):
 
     utils.print_info(f'hooked {hooked_count} target opcode instructions')
 
+def _find_utf16_strings(data, prefix):
+    found = []
+    cursor = 0
+    while True:
+        cursor = data.find(prefix, cursor)
+        if cursor == -1:
+            break
+        terminator = data.find(b'\x00\x00', cursor)
+        if terminator == -1:
+            break
+        if (terminator - cursor) % 2:
+            terminator += 1
+        try:
+            value = data[cursor:terminator].decode('utf-16le')
+        except UnicodeDecodeError:
+            cursor += len(prefix)
+            continue
+        if value and value not in found:
+            found.append(value)
+        cursor += len(prefix)
+    return found
+
+def collect_static_reachability(driver_path):
+    reachability = globals.basic_info.setdefault('reachability', {})
+    reachability['io_create_device_imported'] = bool(globals.proj.loader.find_symbol('IoCreateDevice'))
+    reachability['io_create_device_secure_imported'] = bool(globals.proj.loader.find_symbol('IoCreateDeviceSecure'))
+    if reachability['io_create_device_imported'] and not reachability['io_create_device_secure_imported']:
+        reachability['missing_security_descriptor_likely'] = True
+
+    try:
+        with open(driver_path, 'rb') as f:
+            data = f.read()
+    except OSError:
+        return
+
+    device_names = _find_utf16_strings(data, '\\Device\\'.encode('utf-16le'))
+    if device_names:
+        globals.basic_info.setdefault('DeviceName', [])
+        for name in device_names:
+            if name not in globals.basic_info['DeviceName']:
+                globals.basic_info['DeviceName'].append(name)
+
+    symbolic_links = []
+    for prefix in globals.DOS_DEVICES:
+        symbolic_links.extend(_find_utf16_strings(data, prefix))
+    if symbolic_links:
+        reachability['symbolic_link_created'] = True
+        reachability['symbolic_link_source'] = 'static_utf16_scan'
+        globals.basic_info.setdefault('SymbolicLink', [])
+        for name in symbolic_links:
+            if name not in globals.basic_info['SymbolicLink']:
+                globals.basic_info['SymbolicLink'].append(name)
+
 
 def analyze_driver(driver_path):
     try:
@@ -569,6 +632,7 @@ def analyze_driver(driver_path):
 
     # Hook target kernel APIs.
     find_hook_func()
+    collect_static_reachability(driver_path)
     
     if globals.args.exclude:
         for addr in [int(e, 16) for e in globals.args.exclude.split(',')]:
@@ -577,6 +641,7 @@ def analyze_driver(driver_path):
 
     globals.DO_NOTHING = utils.next_base_addr()
     globals.proj.hook(globals.DO_NOTHING, hooks.HookDoNothing(cc=globals.mycc))
+    globals.proj.hook_symbol('memset', hooks.HookMemset(cc=globals.mycc))
     globals.proj.hook_symbol('memmove', hooks.HookMemcpy(cc=globals.mycc))
     globals.proj.hook_symbol('memcpy', hooks.HookMemcpy(cc=globals.mycc))
     globals.proj.hook_symbol('ZwOpenSection', hooks.HookZwOpenSection(cc=globals.mycc))
@@ -614,6 +679,7 @@ def analyze_driver(driver_path):
     globals.proj.hook_symbol("ZwWriteFile", hooks.HookZwWriteFile(cc=globals.mycc))
     globals.proj.hook_symbol("ZwCreateKey", hooks.HookZwCreateKey(cc=globals.mycc))
     globals.proj.hook_symbol("ZwOpenKey", hooks.HookZwOpenKey(cc=globals.mycc))
+    globals.proj.hook_symbol("ZwSetValueKey", hooks.HookZwSetValueKey(cc=globals.mycc))
     globals.proj.hook_symbol("ZwDeleteValueKey", hooks.HookZwDeleteValueKey(cc=globals.mycc))
     globals.proj.hook_symbol("ZwQueryValueKey", hooks.HookZwQueryValueKey(cc=globals.mycc))
     globals.proj.hook_symbol("NdisRegisterProtocolDriver", hooks.HookNdisRegisterProtocolDriver(cc=globals.mycc))
@@ -641,8 +707,13 @@ def analyze_driver(driver_path):
     globals.proj.hook_symbol('IoCreateFile', hooks.HookIoCreateFile(cc=globals.mycc))
     globals.proj.hook_symbol('IoCreateFileEx', hooks.HookIoCreateFileEx(cc=globals.mycc))
     globals.proj.hook_symbol('IoCreateFileSpecifyDeviceObjectHint', hooks.HookIoCreateFileSpecifyDeviceObjectHint(cc=globals.mycc))
+    globals.proj.hook_symbol('ZwSetInformationFile', hooks.HookZwSetInformationFile(cc=globals.mycc))
     globals.proj.hook_symbol('ObCloseHandle', hooks.HookObCloseHandle(cc=globals.mycc))
     globals.proj.hook_symbol('KeStackAttachProcess', hooks.HookKeStackAttachProcess(cc=globals.mycc))
+    globals.proj.hook_symbol('KeAttachProcess', hooks.HookKeAttachProcess(cc=globals.mycc))
+    globals.proj.hook_symbol('ZwCreateJobObject', hooks.HookZwCreateJobObject(cc=globals.mycc))
+    globals.proj.hook_symbol('ZwAssignProcessToJobObject', hooks.HookZwAssignProcessToJobObject(cc=globals.mycc))
+    globals.proj.hook_symbol('ZwTerminateJobObject', hooks.HookZwTerminateJobObject(cc=globals.mycc))
 
 
     find_targets(driver_path)

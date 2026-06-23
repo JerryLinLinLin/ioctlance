@@ -32,18 +32,13 @@ def b_mem_read(state):
                 # Add constraints to test whether the pointer is null or not.
                 tmp_state = state.copy()
                 if target == 'SystemBuffer':
-                    if '*' in str(state.inspect.mem_read_address):
+                    if utils.report_buffer_access(state, 'read', state.inspect.mem_read_address, state.inspect.mem_read_length):
+                        pass
+                    elif '*' in str(state.inspect.mem_read_address):
                         # If SystemBuffer is a pointer, check whether it is controllable.
                         tmp_state.solver.add(tmp_state.inspect.mem_read_address == 0x87)
                         if tmp_state.satisfiable() and not str(target_base) in state.globals['tainted_MmIsAddressValid']:
                             utils.print_vuln('read/write controllable address', 'read', state, {}, {'read from': str(state.inspect.mem_read_address)})
-                    else:
-                        # If SystemBuffer is not a pointer, check whether it can be null.
-                        tmp_state.solver.add(globals.SystemBuffer == 0)
-                        tmp_state.solver.add(globals.InputBufferLength == 0)
-                        tmp_state.solver.add(globals.OutputBufferLength == 0)
-                        if tmp_state.satisfiable() and str(target_base) not in state.globals['tainted_MmIsAddressValid']:
-                            utils.print_vuln('null pointer dereference - input buffer', 'read input buffer', state, {}, {'read from': str(state.inspect.mem_read_address)})
                 elif target == 'Type3InputBuffer' or target == 'UserBuffer':
                     # If Type3InputBuffer or UserBuffer is a pointer, check whether it is controllable.
                     if target == 'Type3InputBuffer':
@@ -88,18 +83,13 @@ def b_mem_write(state):
                 # Add constraints to test whether the pointer is null or not.
                 tmp_state = state.copy()
                 if target == 'SystemBuffer':
-                    if '*' in str(state.inspect.mem_write_address):
+                    if utils.report_buffer_access(state, 'write', state.inspect.mem_write_address, state.inspect.mem_write_length):
+                        pass
+                    elif '*' in str(state.inspect.mem_write_address):
                         # If SystemBuffer is a pointer, check whether it is controllable.
                         tmp_state.solver.add(tmp_state.inspect.mem_write_address == 0x87)
                         if tmp_state.satisfiable():
                             utils.print_vuln('read/write controllable address', 'write', state, {}, {'write to': str(state.inspect.mem_write_address)})
-                    else:
-                        # If SystemBuffer is not a pointer, check whether it can be null.
-                        tmp_state.solver.add(globals.SystemBuffer == 0)
-                        tmp_state.solver.add(globals.InputBufferLength == 0)
-                        tmp_state.solver.add(globals.OutputBufferLength == 0)
-                        if tmp_state.satisfiable() and str(target_base) not in state.globals['tainted_MmIsAddressValid']:
-                            utils.print_vuln('null pointer dereference - input buffer', 'write input buffer', state, {}, {'write to': str(state.inspect.mem_write_address)})
                 elif target == 'Type3InputBuffer' or target == 'UserBuffer':
                     # If Type3InputBuffer or UserBuffer is a pointer, check whether it is controllable.
                     if target == 'Type3InputBuffer':

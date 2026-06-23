@@ -6,6 +6,36 @@ import globals
 import sys
 import json
 
+METHOD_BUFFERED = 0
+METHOD_IN_DIRECT = 1
+METHOD_OUT_DIRECT = 2
+METHOD_NEITHER = 3
+
+METHOD_NAMES = {
+    METHOD_BUFFERED: 'METHOD_BUFFERED',
+    METHOD_IN_DIRECT: 'METHOD_IN_DIRECT',
+    METHOD_OUT_DIRECT: 'METHOD_OUT_DIRECT',
+    METHOD_NEITHER: 'METHOD_NEITHER',
+}
+
+ACCESS_NAMES = {
+    0: 'FILE_ANY_ACCESS',
+    1: 'FILE_READ_ACCESS',
+    2: 'FILE_WRITE_ACCESS',
+    3: 'FILE_READ_WRITE_ACCESS',
+}
+
+OBJ_FORCE_ACCESS_CHECK = 0x400
+FILE_DISPOSITION_INFORMATION = 13
+USER_TAINT_ROOTS = (
+    'SystemBuffer',
+    'Type3InputBuffer',
+    'UserBuffer',
+    'InputBufferLength',
+    'OutputBufferLength',
+    'IoControlCode',
+)
+
 def normalize_capstone_operand(op_str):
     op_str = (op_str or '').lower().replace('0x', '').replace(' ', '')
     tokens = []
@@ -16,40 +46,276 @@ def normalize_capstone_operand(op_str):
     return ','.join(tokens)
 
 def tainted_buffer(s):
-    # The tainted buffer contains only one symbolic variable.
-    if len(s.variables) != 1:
+    roots = taint_roots(s)
+    for root in USER_TAINT_ROOTS:
+        if root in roots:
+            return root
+    return ''
+
+def taint_roots(expr):
+    roots = set()
+    if expr is None:
+        return roots
+
+    for variable in getattr(expr, 'variables', set()) or set():
+        for root in USER_TAINT_ROOTS:
+            if root in variable:
+                roots.add(root)
+
+    expr_str = str(expr)
+    for root in USER_TAINT_ROOTS:
+        if root in expr_str:
+            roots.add(root)
+    return roots
+
+def is_user_controlled(expr):
+    return bool(taint_roots(expr))
+
+def decode_ioctl(ioctl):
+    value = int(ioctl)
+    method = value & 0x3
+    access = (value >> 14) & 0x3
+    return {
+        'value': hex(value),
+        'device_type': hex((value >> 16) & 0xffff),
+        'access': access,
+        'access_name': ACCESS_NAMES.get(access, f'ACCESS_{access}'),
+        'function': hex((value >> 2) & 0xfff),
+        'method': method,
+        'method_name': METHOD_NAMES.get(method, f'METHOD_{method}'),
+    }
+
+def current_ioctl_context(state):
+    if globals.IoControlCode is None:
+        return None
+
+    try:
+        ioctl = state.solver.eval(globals.IoControlCode)
+    except Exception:
+        return None
+
+    context = decode_ioctl(ioctl)
+    context['buffers'] = method_buffer_mapping(context['method'])
+    return context
+
+def method_buffer_mapping(method):
+    if method == METHOD_BUFFERED:
+        return {
+            'input': 'IRP.AssociatedIrp.SystemBuffer',
+            'output': 'IRP.AssociatedIrp.SystemBuffer',
+        }
+    if method in (METHOD_IN_DIRECT, METHOD_OUT_DIRECT):
+        return {
+            'input': 'IRP.AssociatedIrp.SystemBuffer',
+            'output': 'IRP.MdlAddress mapped system address',
+            'raw_output_pointer': 'IRP.UserBuffer',
+        }
+    return {
+        'input': 'IO_STACK_LOCATION.Parameters.DeviceIoControl.Type3InputBuffer',
+        'output': 'IRP.UserBuffer',
+    }
+
+def expr_key(state, expr):
+    if expr is None:
         return ''
-    
-    # Check the tainted symbolic variable.
-    s = str(s)
-    if 'SystemBuffer' in s:
-        return 'SystemBuffer'
-    elif 'Type3InputBuffer' in s:
-        return 'Type3InputBuffer'
-    elif 'UserBuffer' in s:
-        return 'UserBuffer'
-    elif 'InputBufferLength' in s:
-        return 'InputBufferLength'
-    elif 'OutputBufferLength' in s:
-        return 'OutputBufferLength'
-    else:
-        return ''
+    variables = sorted(getattr(expr, 'variables', set()) or set())
+    if variables:
+        return '|'.join(variables)
+    try:
+        return hex(state.solver.eval(expr))
+    except Exception:
+        return str(expr)
+
+def record_provenance(state, collection, expr, kind, source, user_controlled=False, details=None):
+    entry = {
+        'key': expr_key(state, expr),
+        'expr': str(expr),
+        'kind': kind,
+        'source': source,
+        'user_controlled': bool(user_controlled),
+        'details': details or {},
+    }
+    state.globals[collection] = tuple(state.globals.get(collection, ())) + (entry,)
+    return entry
+
+def find_provenance(state, collection, expr, kind=None):
+    key = expr_key(state, expr)
+    expr_str = str(expr)
+    matches = []
+    for entry in tuple(state.globals.get(collection, ())):
+        if kind is not None and entry.get('kind') != kind:
+            continue
+        if entry.get('key') == key or entry.get('expr') == expr_str:
+            matches.append(entry)
+    return matches
+
+def record_handle(state, handle, kind, source, user_controlled=False, details=None):
+    return record_provenance(state, 'handle_provenance', handle, kind, source, user_controlled, details)
+
+def handle_is_user_controlled(state, handle, kind=None, raw_ok=False):
+    if raw_ok and is_user_controlled(handle):
+        return True
+    return any(entry.get('user_controlled') for entry in find_provenance(state, 'handle_provenance', handle, kind))
+
+def record_object(state, obj, kind, source, user_controlled=False, details=None):
+    return record_provenance(state, 'object_provenance', obj, kind, source, user_controlled, details)
+
+def object_is_user_controlled(state, obj, kind=None, raw_ok=False):
+    if raw_ok and is_user_controlled(obj):
+        return True
+    return any(entry.get('user_controlled') for entry in find_provenance(state, 'object_provenance', obj, kind))
+
+def object_attributes_info(state, ObjectAttributes):
+    info = {
+        'ObjectAttributes': str(ObjectAttributes),
+        'ObjectName': '',
+        'ObjectName.Buffer': '',
+        'Attributes': '',
+        'force_access_check_absent_possible': False,
+        'user_controlled': False,
+    }
+
+    try:
+        ObjectName = state.mem[ObjectAttributes].struct._OBJECT_ATTRIBUTES.ObjectName.resolved
+        Attributes = state.mem[ObjectAttributes].struct._OBJECT_ATTRIBUTES.Attributes.resolved
+        Buffer = state.mem[ObjectName].struct._UNICODE_STRING.Buffer.resolved
+    except Exception:
+        return info
+
+    info['ObjectName'] = str(ObjectName)
+    info['ObjectName.Buffer'] = str(Buffer)
+    info['Attributes'] = str(Attributes)
+
+    tmp_state = state.copy()
+    try:
+        tmp_state.solver.add(Attributes & OBJ_FORCE_ACCESS_CHECK == 0)
+        info['force_access_check_absent_possible'] = tmp_state.satisfiable()
+    except Exception:
+        info['force_access_check_absent_possible'] = True
+
+    try:
+        object_name_value = state.memory.load(Buffer, 0x80, disable_actions=True, inspect=False)
+        info['ObjectName.BufferValue'] = str(object_name_value.reversed)
+    except Exception:
+        object_name_value = None
+        info['ObjectName.BufferValue'] = ''
+
+    tainted_unicode_strings = tuple(state.globals.get('tainted_unicode_strings', ()))
+    info['user_controlled'] = (
+        str(Buffer) in tainted_unicode_strings
+        or str(ObjectName) in tainted_unicode_strings
+        or is_user_controlled(ObjectName)
+        or is_user_controlled(Buffer)
+        or is_user_controlled(object_name_value)
+    )
+    return info
 
 def analyze_ObjectAttributes(func_name, state, ObjectAttributes):
-    ObjectName = state.mem[ObjectAttributes].struct._OBJECT_ATTRIBUTES.ObjectName.resolved
-    Attributes = state.mem[ObjectAttributes].struct._OBJECT_ATTRIBUTES.Attributes.resolved
-    Buffer = state.mem[ObjectName].struct._UNICODE_STRING.Buffer.resolved
+    info = object_attributes_info(state, ObjectAttributes)
+
+    # Check if the ObjectName is controllable and access checks are not forced.
+    if info['force_access_check_absent_possible'] and info['user_controlled']:
+        ret_addr = hex(state.callstack.ret_addr)
+        print_vuln(f'ObjectName in ObjectAttributes controllable', func_name, state, {'ObjectAttributes': info}, {'return address': ret_addr})
+    
+    return info
+
+def unicode_string_user_controlled(state, unicode_string_ptr):
+    if is_user_controlled(unicode_string_ptr):
+        return True
+
+    try:
+        buffer_ptr = state.mem[unicode_string_ptr].struct._UNICODE_STRING.Buffer.resolved
+    except Exception:
+        return False
+
+    if str(buffer_ptr) in tuple(state.globals.get('tainted_unicode_strings', ())):
+        return True
+
+    try:
+        data = state.memory.load(buffer_ptr, 0x80, disable_actions=True, inspect=False)
+    except Exception:
+        data = None
+
+    return is_user_controlled(buffer_ptr) or is_user_controlled(data)
+
+def _access_len_bytes(state, length):
+    try:
+        if isinstance(length, int):
+            return max(1, length)
+        if getattr(length, 'symbolic', False):
+            return max(1, state.solver.min(length))
+        return max(1, state.solver.eval(length))
+    except Exception:
+        return 1
+
+def _offset_from_base(state, address, base):
+    try:
+        if str(address) == str(base):
+            return 0
+        diff = address - base
+        value = state.solver.eval(diff)
+        bits = diff.size()
+        if value >= (1 << (bits - 1)):
+            value -= 1 << bits
+        if 0 <= value < 0x1000000:
+            return value
+    except Exception:
+        return None
+    return None
+
+def _taint_base(expr):
+    try:
+        asts = [i for i in expr.children_asts()]
+    except Exception:
+        return expr
+
+    for ast in asts:
+        if tainted_buffer(ast):
+            return ast
+    return asts[0] if len(asts) > 1 else expr
+
+def report_buffer_access(state, access, address, length):
+    if state.globals.get('suppress_buffer_access_vulns', False):
+        return True
+
+    address_str = str(address)
+    if 'SystemBuffer' not in address_str or '*' in address_str:
+        return False
+
+    base = _taint_base(address)
+    if str(base) in state.globals.get('tainted_ProbeForRead', ()):
+        return True
+    if access == 'write' and str(base) in state.globals.get('tainted_ProbeForWrite', ()):
+        return True
+    if str(base) in state.globals.get('tainted_MmIsAddressValid', ()):
+        return True
+
+    offset = _offset_from_base(state, address, globals.SystemBuffer)
+    if offset is None:
+        return True
+
+    access_len = _access_len_bytes(state, length)
+    needed = offset + access_len
+    limit = globals.InputBufferLength if access == 'read' else globals.OutputBufferLength
+    limit_name = 'input' if access == 'read' else 'output'
     tmp_state = state.copy()
 
-    # Attrbitues is not OBJ_FORCE_ACCESS_CHECK.
-    tmp_state.solver.add(Attributes & 1024 == 0)
-    
-    # Check if the ObjectName is controllable.
-    if tmp_state.satisfiable() and (str(state.mem[ObjectName].struct._UNICODE_STRING.Buffer.resolved) in state.globals['tainted_unicode_strings'] or tainted_buffer(state.memory.load(Buffer, 0x80))):
-        ret_addr = hex(state.callstack.ret_addr)
-        print_vuln(f'ObjectName in ObjectAttributes controllable', func_name, state, {'ObjectAttributes': {'ObjectName': str(ObjectName), 'ObjectName.Buffer': str(state.memory.load(Buffer, 0x80).reversed), 'Attributes': str(Attributes)}}, {'return address': ret_addr})
-    
-    return
+    try:
+        tmp_state.solver.add(limit < needed)
+        undersized_possible = tmp_state.satisfiable()
+    except Exception:
+        undersized_possible = False
+
+    if undersized_possible:
+        print_vuln(
+            f'undersized {limit_name} buffer access',
+            f'{access} {limit_name} buffer',
+            state,
+            {'buffer': 'SystemBuffer', 'offset': hex(offset), 'access_size': access_len, 'required_size': hex(needed)},
+            {f'{access} from' if access == 'read' else f'{access} to': address_str},
+        )
+    return True
 
 def next_base_addr(size=0x10000):
     v = globals.FIRST_ADDR
@@ -101,6 +367,11 @@ def print_vuln(title, description, state, parameters, others):
     globals.vulns_unique.add(vuln_nnuple)
    
     data['others'] = others
+    ioctl_context = current_ioctl_context(state)
+    if ioctl_context:
+        data['others']['ioctl_context'] = ioctl_context
+    if globals.basic_info.get('reachability'):
+        data['others']['reachability'] = globals.basic_info['reachability']
     if 'tainted_ProbeForRead' in state.globals and len(state.globals['tainted_ProbeForRead']) > 0:
         data['others']['ProbeForRead'] = state.globals['tainted_ProbeForRead']
     if 'tainted_ProbeForWrite' in state.globals and len(state.globals['tainted_ProbeForWrite']) > 0:

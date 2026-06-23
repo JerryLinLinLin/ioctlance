@@ -4,26 +4,78 @@ import claripy
 import angr
 import ipdb
 
-def wrmsr_hook(state):
-    # Check if we can control the parameters of wrmsr.
-    if utils.tainted_buffer(state.regs.eax) and utils.tainted_buffer(state.regs.ecx) and utils.tainted_buffer(state.regs.edx):
-        # Check whether the regsiter is constrained.
-        tmp_state = state.copy()
-        tmp_state.solver.add(claripy.Or(tmp_state.regs.ecx == 0x00000174, tmp_state.regs.ecx == 0x00000175, tmp_state.regs.ecx == 0x00000176, tmp_state.regs.ecx == 0xC0000081, tmp_state.regs.ecx == 0xC0000082, tmp_state.regs.ecx == 0xC0000083))
+IO_REG_WIDTHS = {
+    'al': 8,
+    'ax': 16,
+    'eax': 32,
+    'rax': 64,
+}
 
-        if tmp_state.satisfiable():
-            utils.print_vuln('arbitrary wrmsr', '', state, {'Register': str(state.regs.ecx), 'Value': (str(state.regs.edx), str(state.regs.eax))}, {})
+def _current_instruction(state):
+    try:
+        return globals.proj.factory.block(state.addr).capstone.insns[0]
+    except Exception:
+        return None
+
+def _operands(state):
+    insn = _current_instruction(state)
+    if insn is None:
+        return []
+    op_str = utils.normalize_capstone_operand(insn.op_str)
+    return [op for op in op_str.split(',') if op]
+
+def _reg_value(state, reg):
+    return getattr(state.regs, reg)
+
+def wrmsr_hook(state):
+    if utils.is_user_controlled(state.regs.ecx) and (utils.is_user_controlled(state.regs.eax) or utils.is_user_controlled(state.regs.edx)):
+        utils.print_vuln('arbitrary wrmsr', '', state, {'Register': str(state.regs.ecx), 'Value': (str(state.regs.edx), str(state.regs.eax))}, {})
+
+def rdmsr_hook(state):
+    if utils.is_user_controlled(state.regs.ecx):
+        utils.print_vuln('arbitrary rdmsr', '', state, {'Register': str(state.regs.ecx)}, {})
+    state.regs.eax = claripy.BVS(f'rdmsr_eax_{hex(state.addr)}', 32)
+    state.regs.edx = claripy.BVS(f'rdmsr_edx_{hex(state.addr)}', 32)
 
 
 def out_hook(state):
-    # Check if we can control the parameters of out.
-    if utils.tainted_buffer(state.regs.eax) and utils.tainted_buffer(state.regs.edx):
-        # Check whether the port is constrained (can be 0xcf9 or not).
-        tmp_state = state.copy()
-        tmp_state.solver.add(tmp_state.regs.dx == 0xcf9)
-        tmp_state.solver.add(tmp_state.regs.ax == 0xe)
-        if tmp_state.satisfiable():
-            utils.print_vuln('arbitrary out', '', state, {'Port': str(state.regs.dx), 'Data': str(state.regs.al)}, {})
+    operands = _operands(state)
+    if len(operands) != 2:
+        return
+
+    port_op, data_op = operands
+    if port_op != 'dx' or data_op not in IO_REG_WIDTHS:
+        return
+
+    data = _reg_value(state, data_op)
+    if utils.is_user_controlled(state.regs.dx) and utils.is_user_controlled(data):
+        utils.print_vuln(
+            'arbitrary out',
+            '',
+            state,
+            {'Port': str(state.regs.dx), 'Data': str(data), 'Width': IO_REG_WIDTHS[data_op]},
+            {},
+        )
+
+def in_hook(state):
+    operands = _operands(state)
+    if len(operands) != 2:
+        return
+
+    data_op, port_op = operands
+    if port_op != 'dx' or data_op not in IO_REG_WIDTHS:
+        return
+
+    if utils.is_user_controlled(state.regs.dx):
+        utils.print_vuln(
+            'arbitrary in',
+            '',
+            state,
+            {'Port': str(state.regs.dx), 'Destination': data_op, 'Width': IO_REG_WIDTHS[data_op]},
+            {},
+        )
+
+    setattr(state.regs, data_op, claripy.BVS(f'in_{data_op}_{hex(state.addr)}', IO_REG_WIDTHS[data_op]))
 
 
 def rep_movsb_hook(state):
